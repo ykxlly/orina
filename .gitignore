@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.bak*
+*~
+*.orig
+*.rej
+.env
+.env.*
+!.env.example
+/dist/
+/build/
+*.egg-info/
+*.jsonl
+.orina/
+*.html
+*.csv

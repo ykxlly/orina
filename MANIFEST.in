@@ -1,0 +1,12 @@
+include LICENSE
+include SECURITY.md
+include README.md
+include docs/orina-quickstart.md
+include docs/orina-quickstart-en.md
+include docs/orina-readme-en.md
+include docs/orina-incident-playbook.md
+include docs/orina-incident-playbook-en.md
+include docs/orina-backup-restore-test.md
+include docs/orina-backup-restore-test-en.md
+include docs/orina-unreachable-owner.md
+include docs/orina-unreachable-owner-en.md

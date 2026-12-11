@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orina"
+version = "0.1.0"
+description = "A security agent that never acts without approval: read-only patrol of SSH logs and local state, deterministic judgments, and a tamper-evident ledger."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Hiroto Yokoyama" }]
+keywords = [
+    "ai-agent",
+    "approval",
+    "audit-ledger",
+    "fail-closed",
+    "human-in-the-loop",
+    "ssh",
+    "security",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Natural Language :: Japanese",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Topic :: Security",
+]
+dependencies = []
+
+[project.scripts]
+orina = "rusuban.orina_cli:main"
+
+[tool.setuptools]
+packages = ["rusuban"]
