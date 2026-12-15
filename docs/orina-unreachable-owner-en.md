@@ -113,7 +113,7 @@ blank.
 ## Material to gather first
 
 - A measured false-alarm rate (under the current yardstick, no
-  rate is shown with fewer than 10 reactions). While the
+  rate is shown with 10 or fewer reactions). While the
   false-alarm rate is high, the lockout cost of Options B and
   D is large.
 - The real revocation inventory, filled in. Without knowing

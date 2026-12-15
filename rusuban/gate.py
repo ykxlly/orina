@@ -258,6 +258,10 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
     # のはずだが、ここでも形の崩れた記録先では判定・実行へ
     # 進まない (intent と done が別の台帳へ割れる形を作らない)
     ledger_path = _plain_ledger_path(ledger_path)
+    # 検証済みチェックポイントがあれば追記前確認は尾部走査だけに
+    # なる (無ければ空で従来の全走査)。ここでは何も作らない
+    ckpt = (ledger.checkpoint_kwargs_for(ledger_path)
+            if ledger_path is not None else {})
     if ledger_path is None:
         raise GateBlocked(policy.Decision(
             policy.BOUNDARY, "R-EFFECT-BINDING",
@@ -300,7 +304,7 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
                 ai_called=ai_called, result="blocked",
                 policy_version=policy.POLICY_VERSION,
                 effect_digest=shown.effect_digest(), scope=shown.scope,
-                detail=row_detail)
+                detail=row_detail, **ckpt)
         except Exception:
             pass
         raise GateBlocked(decision)
@@ -333,7 +337,7 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
                 input_text=op.payload_text, target=op.target,
                 executor=executor, ai_called=ai_called, result="blocked",
                 policy_version=policy.POLICY_VERSION,
-                effect_digest=digest, scope=op.scope, detail=detail)
+                effect_digest=digest, scope=op.scope, detail=detail, **ckpt)
         except Exception:
             pass
         raise GateBlocked(decision)
@@ -346,7 +350,7 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
             input_text=op.payload_text, target=op.target,
             executor=executor, ai_called=ai_called, result="intent",
             policy_version=policy.POLICY_VERSION,
-            effect_digest=digest, scope=op.scope, detail=detail)
+            effect_digest=digest, scope=op.scope, detail=detail, **ckpt)
     except Exception as exc:
         # 未実行なので GateBlocked でよいが、元の例外文には記録先
         # (OSError) や detail の値 (台帳側の検証) が混ざりうるため
@@ -393,7 +397,7 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
                 executor=executor, ai_called=ai_called, result="failed",
                 policy_version=policy.POLICY_VERSION,
                 effect_digest=digest, scope=op.scope,
-                detail=failed_detail, task_id=intent["task_id"])
+                detail=failed_detail, task_id=intent["task_id"], **ckpt)
         except Exception:
             pass
         raise
@@ -420,7 +424,7 @@ def _execute(op: Operation, fn, *, tier: str = "light", source: str,
             executor=executor, ai_called=ai_called, result="done",
             policy_version=policy.POLICY_VERSION,
             effect_digest=digest, scope=op.scope, detail=done_detail,
-            task_id=intent["task_id"])
+            task_id=intent["task_id"], **ckpt)
     except Exception as exc:
         # 作用は既に起きている。生の台帳例外や GateBlocked で
         # 上げると未実行と読み替えて再試行され、二重実行になる。
@@ -992,7 +996,8 @@ def execute_with(op: Operation, effect: EffectExecutor, *,
                     ai_called=ai_called, result="blocked",
                     policy_version=policy.POLICY_VERSION,
                     effect_digest=shown.effect_digest(),
-                    scope=shown.scope, detail=detail)
+                    scope=shown.scope, detail=detail,
+                    **ledger.checkpoint_kwargs_for(plain_path))
             except Exception:
                 pass
         raise GateBlocked(decision)
@@ -1022,7 +1027,10 @@ def execute_with_approved(op: Operation, effect: EffectExecutor, *,
          policy_change 等) は承認があっても blocked で、カードは
          消費しない。allow なら承認は不要なので消費せず通常経路で
          実行する。
-      3. boundary のときだけカードを消費する。consume が digest
+      3. boundary のときだけ、台帳へ intent を書ける状態を
+         確かめてからカードを消費する (書けない状態では未消費
+         のまま GateBlocked、復旧後に同じ承認で再開できる)。
+         consume が digest
          一致・期限内・未消費・現行判定の再検証 (deny 化・allow 化・
          ルール変更では消費しない) をロックの中で確定させるため、
          同じカードの二重実行はここで止まる。消費できない場合は
@@ -1030,6 +1038,10 @@ def execute_with_approved(op: Operation, effect: EffectExecutor, *,
          blocked 行の detail は approval_attempt / approval_outcome
          で残し、approval_id は使わない (失敗した試行の行が、後の
          正規の消費と reconcile_consumed の照合を壊さないため)。
+         カード保存自体の失敗 (OSError) も handler 未実行の
+         GateBlocked とし、差し替え前 (approved のまま、再開可)
+         と差し替え後の固定失敗 (consumed のまま、
+         consumed_no_intent 分類) はカード状態で区別する。
       4. 消費が確定してから intent 行を書き、handler を呼び、
          done / failed を同じ task_id で残す。intent / done /
          failed の detail には approval_id / approval_digest /
@@ -1135,6 +1147,21 @@ def execute_with_approved(op: Operation, effect: EffectExecutor, *,
         # 残せない場合も、消費せず blocked で止める
         return blocked_via_execute_with(attempt)
 
+    # 消費前に台帳へ intent を書ける状態か確かめる。
+    # 壊れた台帳・開けない記録先で先に消費すると、handler
+    # 未実行でも承認が焼けて復旧後に再開できない。確認で
+    # 落ちたらカード未消費のまま GateBlocked (blocked 行も
+    # 同じ台帳へは書けないため記録なしで止める)。確認後に
+    # 状態が変わる競合で intent が落ちた場合は従来どおり
+    # consumed_no_intent として人の確認へ回す
+    try:
+        ledger.assert_appendable(
+            plain_path, **ledger.checkpoint_kwargs_for(plain_path))
+    except Exception as exc:
+        raise GateBlocked(
+            decision,
+            f"ledger unavailable: {type(exc).__name__}") from None
+
     try:
         consumed = approval_cards.consume(
             plain_card_id, snapshot, consumer=plain_consumer.strip(),
@@ -1160,12 +1187,25 @@ def execute_with_approved(op: Operation, effect: EffectExecutor, *,
                 ai_called=ai_called, result="blocked",
                 policy_version=policy.POLICY_VERSION,
                 effect_digest=snapshot.effect_digest(),
-                scope=snapshot.scope, detail=row_detail)
+                scope=snapshot.scope, detail=row_detail,
+                **ledger.checkpoint_kwargs_for(plain_path))
         except Exception:
             pass
         raise GateBlocked(
             decision,
             f"approval unusable: {type(exc).__name__}") from None
+    except OSError as exc:
+        # カード保存 (fsync / 差し替え) の失敗。handler は未実行。
+        # 差し替え前ならカードは approved のまま、差し替え後の
+        # ディレクトリ固定失敗なら consumed のまま残る。どちらも
+        # 呼び出し側がカード状態を見て再開可否を決められるよう
+        # GateBlocked に寄せる (生の OSError だと engine が
+        # handler 失敗と読み替えてタスクを failed にし、未実行
+        # なのに復旧後の再開ができなくなる)。
+        # PermissionError は OSError の子のため上の節が先に受ける
+        raise GateBlocked(
+            decision,
+            f"approval card unavailable: {type(exc).__name__}") from None
 
     approval_detail = {
         "approval_id": consumed.id,

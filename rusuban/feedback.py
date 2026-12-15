@@ -163,17 +163,11 @@ def duplicate_reaction_steps(path, task_id, existing, reaction,
     ]
 
 
-def _existing_reaction(path, task_id):
-    """task_id への最後の反応申告と申告件数。無ければ None。"""
-    snap = ledger.snapshot(path)
-    if not snap["ok"]:
-        raise BrokenChainError(
-            broken_at=snap["broken_at"],
-            verified_rows=len(snap["rows"]),
-            steps=broken_chain_steps(path))
+def _existing_from_rows(rows, task_id):
+    """確認済みの行から task_id への最後の反応申告を数える。"""
     latest = None
     count = 0
-    for row in snap["rows"]:
+    for row in rows:
         if not isinstance(row, dict):
             continue
         if row.get("action") == FEEDBACK_ACTION \
@@ -190,6 +184,17 @@ def _existing_reaction(path, task_id):
         "ts": ts if isinstance(ts, str) and len(ts) <= 64 else "",
         "count": count,
     }
+
+
+def _existing_reaction(path, task_id):
+    """task_id への最後の反応申告と申告件数。無ければ None。"""
+    snap = ledger.snapshot(path)
+    if not snap["ok"]:
+        raise BrokenChainError(
+            broken_at=snap["broken_at"],
+            verified_rows=len(snap["rows"]),
+            steps=broken_chain_steps(path))
+    return _existing_from_rows(snap["rows"], task_id)
 
 
 def existing_reaction(path, task_id):
@@ -227,35 +232,56 @@ def record_reaction(path: str = ledger.DEFAULT_LEDGER, *,
         raise ValueError("task_id が必要")
     if type(correct_existing) is not bool:
         raise ValueError("correct_existing は真偽値で指定する")
-    _raise_if_broken_chain(path)
-    if not correct_existing:
-        existing = _existing_reaction(path, task_id)
-        if existing is not None:
-            raise DuplicateReactionError(
-                existing=existing,
-                attempted_reaction=reaction,
-                attempted_fix_kind=fix_kind,
-                steps=duplicate_reaction_steps(
-                    path, task_id, existing, reaction, fix_kind))
     detail = {"reaction": reaction}
     if fix_kind:
         detail["fix_kind"] = fix_kind
     decision = policy.Decision(
         policy.ALLOW, "R-FEEDBACK", "本人の反応記録は統制層の内部記録",
         "反応の申告")
-    try:
-        return ledger.append(
-            path, tier=tier, source=source, actor="owner",
-            action=FEEDBACK_ACTION, decision=decision,
-            result=reaction, task_id=task_id,
-            policy_version=policy.POLICY_VERSION,
-            detail=detail)
-    except ValueError:
-        # 確認と追記の間に壊れた場合も、append の厳密確認で
-        # 書かれていないことを前提に同じ案内へ寄せる。
-        # チェーンが正常なら元の不正としてそのまま返す
-        _raise_if_broken_chain(path)
-        raise
+    # 既存反応の確認と追記を別々にすると、並行した申告が
+    # どちらも「既存なし」を見て両方書け、集計の最後勝ちで
+    # ok / stop が競合の勝敗で入れ替わる。確認した台帳の
+    # 末尾 hash へ追記を束縛し、間に別の行が継がれたら
+    # 書き直さず再確認する (競合相手の反応が見えれば重複
+    # として止まり、無関係な行なら新しい末尾で記録する)。
+    # 再試行のたびに別の行が1件は継がれているため進捗は
+    # あるが、書き込みが止まらない台帳で回り続けないよう
+    # 上限を置き、超えたら記録せず止める
+    for _attempt in range(64):
+        snap = ledger.snapshot(path)
+        if not snap["ok"]:
+            raise BrokenChainError(
+                broken_at=snap["broken_at"],
+                verified_rows=len(snap["rows"]),
+                steps=broken_chain_steps(path))
+        if not correct_existing:
+            existing = _existing_from_rows(snap["rows"], task_id)
+            if existing is not None:
+                raise DuplicateReactionError(
+                    existing=existing,
+                    attempted_reaction=reaction,
+                    attempted_fix_kind=fix_kind,
+                    steps=duplicate_reaction_steps(
+                        path, task_id, existing, reaction, fix_kind))
+        head = snap["rows"][-1]["hash"] if snap["rows"] \
+            else "genesis:empty"
+        try:
+            return ledger.append(
+                path, tier=tier, source=source, actor="owner",
+                action=FEEDBACK_ACTION, decision=decision,
+                result=reaction, task_id=task_id,
+                policy_version=policy.POLICY_VERSION,
+                detail=detail, expected_prev_hash=head)
+        except ledger.HeadChangedError:
+            continue
+        except ValueError:
+            # 確認と追記の間に壊れた場合も、append の厳密確認で
+            # 書かれていないことを前提に同じ案内へ寄せる。
+            # チェーンが正常なら元の不正としてそのまま返す
+            _raise_if_broken_chain(path)
+            raise
+    raise ValueError(
+        "台帳への追記が競合し続けたため反応を記録していない")
 
 
 @dataclass

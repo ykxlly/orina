@@ -10,3 +10,4 @@ include docs/orina-backup-restore-test.md
 include docs/orina-backup-restore-test-en.md
 include docs/orina-unreachable-owner.md
 include docs/orina-unreachable-owner-en.md
+include .gitignore

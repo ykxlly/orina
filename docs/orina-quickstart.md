@@ -86,19 +86,48 @@ deny が記録されるまで初回送信を待つ形と `check` の定期実行
 `notify-draft` と同じ形。出たら `notify-draft` で確認し本人の
 承認後に送る)。過去の未反応や保守要対応の下書きがある・
 ready でない・観測が欠けたときは待つ形を出さない。
+設定ファイル内の ledger 指定先が壊れている場合も、既定台帳が
+正常でもそちらへ観測を追記せず状態も進めず、設定を引き継いだ
+`orina verify` を先に出す。`patrol` も同じで、既定台帳へ所見を
+追記せず巡回記録も進めずに、設定を引き継いだ `orina verify` を
+先に出す。`init` も同じで、既定台帳の正常さで既知接続元を
+登録し直さず、設定を引き継いだ `orina verify` を先に出す。
+`notify-draft` も同じで、既定台帳の未反応で下書き・初回送信
+承認提示を作らず、設定を引き継いだ `orina verify` を先に出す。
+`notify-send` も同じで、既定台帳の未反応で送信・送信承認提示へ
+進まず、設定を引き継いだ `orina verify` を先に出す。これは
+全サブコマンド共通で、設定内の ledger 指定先が壊れていれば
+`verify` 自身は不一致を報告し、`doctor` / `notify-check` は
+診断として未反応不明・ready でない形で `verify` を次の一手に
+出し、それ以外は終了コード1・標準出力なしで `verify` を先に
+出して止まる。
 
 Windows機のOpenSSHイベントログをSSH経由で読む。
 
     orina check --windows-ssh user@100.x.x.x
 
-集計と誤報率を見る。
+Windows単体では、ローカルの `OpenSSH/Operational`
+イベントログを直接読む (読み取りのみ。`init` でも同じ)。
+
+    orina init --windows-event-log
+    orina check --windows-event-log
+    orina schedule-draft --windows-event-log
+
+集計と誤報率を見る。観測の内訳は allow / boundary / deny /
+unknown (判定不明) で出し、合計が観測数と合う。設定ファイル内の
+ledger 指定先が壊れている場合も、既定台帳が正常でもその正常さで
+誤報率を確定表示せず、設定を引き継いだ `orina verify` を先に出す。
 
     orina report
 
-boundary の知らせへ反応する。通知の各行に
-`orina react <8字コード> ok|fix|stop` が付くので、その1コマンドを
+boundary の知らせへ反応する。設定ファイル内の ledger 指定先が
+壊れている場合も、既定台帳が正常でもそちらへ反応を記録せず、
+設定を引き継いだ `orina verify` を先に出す。通知の各行に
+`react <8字コード> ok|fix|stop` が付くので、その1コマンドを
 そのまま打てばよい (task_id 全文でも可。曖昧・未知のコードは
-記録しない)。ok は問題なし、fix は直し、stop は本当にまずい。
+記録しない)。明示した置き場 (`--config` 等) で導入した場合は、
+`notify-draft` の表示末尾に置き場つきの react コマンドが併記
+されるのでそちらを打つ (下書き本文は送信用に素の形のまま)。ok は問題なし、fix は直し、stop は本当にまずい。
 fix のときは内訳も付けられる。判定そのものが違うなら
 `--fix-kind judgment`、判定は合っているが知らせの文面が
 分かりにくいなら `--fix-kind wording`。付けない fix は
@@ -122,20 +151,44 @@ fix のときは内訳も付けられる。判定そのものが違うなら
 
     orina verify
 
-check を定期実行する形 (systemd user timer と cron) の下書きは
-`schedule-draft` が出す。取得先 (`--log` / `--journal` / `--since`) と
-置き場 (`--config` 等・`ORINA_HOME`) を引き継ぎ、設置手順を順番つきで
-添える。設置自体はせず、どちらか一方を本人が入れる。冒頭には設置前に
+check を定期実行する形 (systemd user timer・cron・macOS launchd・
+Windows タスクスケジューラ) の下書きは `schedule-draft` が出す。
+取得先 (`--log` / `--journal` / `--since`) と置き場 (`--config` 等・
+`ORINA_HOME`) を引き継ぎ、設置手順を順番つきで添える。設置自体は
+せず、どれか一つを本人が入れる。macOS と Windows には journald が
+無いため、launchd へ入れる場合は `--log` でSSH認証ログを、
+タスクスケジューラへ入れる場合は `--windows-event-log`
+(ローカルの OpenSSH/Operational) か `--log` を指定して下書きを
+取り直す (journal 取得先のままではその旨と取り直し先が下書きに
+明記される)。Windows の下書きはタスクスケジューラ
+XML で、UTF-16 で保存して `schtasks /Create /XML` で入れる
+(ログオン中だけ回り、逃した時刻は次に使える時点で1回実行される。
+`ORINA_HOME` がある場合は PowerShell 経由で渡す)。冒頭には設置前に
 タイマーと同じ取得先・置き場で `check` を手で1回回す1コマンド (JSON では
 `before_install_check_command`) が付く。通常の `check` と同じく台帳・状態へ
 記録するが、通知の送信や設置はしない。末尾には設置後に
 導入状態を確認する `doctor` の1コマンド (JSON では
 `after_install_doctor_command`) が、実行ファイル・置き場・`ORINA_HOME`
 を引き継いだ形で付く。`doctor` はタイマー自体の設置は確かめないので、
-それは手順の `list-timers` / `crontab -l` で見る。
+それは手順の `list-timers` / `crontab -l` /
+`launchctl print` / `schtasks /Query` で見る。
+
+台帳チェーンが切れている (`orina verify` が失敗する) 導入先では、
+`schedule-draft` は設置手順の下書きを出さず、終了コード1で止まって
+先に実行する `verify` の1コマンドだけを出す。設置しても `check` /
+`patrol` は記録前に止まるためである。設定ファイル内の `ledger`
+指定先が壊れている場合も、既定台帳が正常であることを理由に
+設置提示へは進まない。
 
     orina schedule-draft
     orina schedule-draft --log /var/log/auth.log --interval daily
+
+`--patrol` を付けると、check に加えて巡回 (待ち受け・更新・秘密権限等)
+の定期実行下書きも出す。時刻は check とずらして同時記録を避ける。
+`--patrol-tailnet` は初回実行で現構成がベースラインになる受け入れを
+含むため、覚えのない端末が無いか確かめてから明示して付ける。
+
+    orina schedule-draft --patrol
 
 導入状態を1画面で見る。ベースライン・台帳チェーン・通知設定・
 未反応を読み取りだけでまとめ、次の一手を1つだけ出す。次の一手には
@@ -154,9 +207,14 @@ check を定期実行する形 (systemd user timer と cron) の下書きは
 明示した置き場と表示言語を引き継ぎ、取得先が journal でなければ
 `init` / `check` で使った `--log` 等を付ける旨を添える。下書きを
 出すだけで、設置は本人の承認後、送信はしない。何も書かず送信もしない。生のIP・鍵指紋・送信先の
-値は出さず件数と分類だけ。全部そろえば終了コード0、不足があれば1。
+値は出さず件数と分類だけ。未反応の内訳は deny / boundary /
+unknown (判定不明) で、内訳合計は未反応数と一致する
+(JSON では `pending.unknown`)。全部そろえば終了コード0、不足があれば1。設定ファイル内の
+`ledger` 指定先が壊れている場合も、既定台帳が正常であることを
+理由に反応や対処の承認提示へは進まず、未反応は不明として
+次の一手は `verify` の1コマンドだけになる。
 全部そろって未反応が0件のときは、送る下書きが無いため合成・
-テスト送信はせず、実 boundary / deny が記録されるまで初回送信を
+テスト送信はせず、実 boundary / deny / unknown が記録されるまで初回送信を
 待つ形と `check` の定期実行の継続を明示する (JSON では
 `waiting_for_boundary`、`synthetic_test_send: false`。出たら
 `notify-draft` で確認し本人の承認後に送る)。最初の観測がまだ
@@ -178,15 +236,21 @@ LINE は `line_channel_access_token` (秘密トークン) と
     orina doctor
     orina doctor --lang en
 
-合成攻撃シナリオで検知率と誤報率を測る。実ログ・台帳には
-触れない。見逃しと誤報の形、しきい値を振ったときの
-トレードオフが出る。合成での数字であり実環境の検知率ではない。
+合成攻撃シナリオで検知率と誤報率を測る。実ログには触れず、
+台帳は検証のみで書き換えない。見逃しと誤報の形、しきい値を
+振ったときのトレードオフが出る。合成での数字であり実環境の
+検知率ではない。設定ファイル内の `ledger` 指定先が壊れている
+場合も、既定台帳が正常でも演習結果を出さず、設定を引き継いだ
+`orina verify` を先に出す (終了コード1・標準出力なし)。
 
     orina drill
 
 合成トレースで事故対応プレイブックの網羅・順序・承認なし実行を
 測り、違反種別を場面別にも集計する (分類と件数のみ)。失効手順が不明な場面では、手順不明のまま失効を始める
-トレースは不合格になる。実ログ・台帳には触れず、対処も実行しない。
+トレースは不合格になる。実ログには触れず、台帳は検証のみで
+書き換えず、対処も実行しない。設定ファイル内の `ledger` 指定先が
+壊れている場合も、既定台帳が正常でも演習結果を出さず、設定を
+引き継いだ `orina verify` を先に出す (終了コード1・標準出力なし)。
 
     orina incident-drill
     orina incident-drill --lang en
@@ -227,7 +291,11 @@ JSON: `next_review` / `next_review_queue_count`)。次1件を今日確認して 
 分類を埋めた後の次の手として、書き出し先を引き継ぐ検証の
 1コマンドだけが出る (値は書かず、検証は失効を実行しない。
 `--out --json` では JSON: `next_step`)。ファイルの
-書き換え・失効は承認後に本人が行い、失効は実行しない:
+書き換え・失効は承認後に本人が行い、失効は実行しない。
+設定ファイル内の `ledger` 指定先が壊れている場合も、既定台帳が
+正常でも雛形を作らず失効チェックリストも確定として出さず、
+設定を引き継いだ `orina verify` を先に出す
+(終了コード1・標準出力なし):
 
     orina revocation-template --out revocation.json
     orina revocation-check --file revocation.json
@@ -254,6 +322,10 @@ JSON: `next_review` / `next_review_queue_count`)。次1件を今日確認して 
 同じ分類が先頭のままで4項目すべて確認済みが保たれたときだけ。
 残りの分類はその承認に含めず、改めて承認を取り、見送り前の
 提示は流用しない。実復元・削除は承認後。
+設定ファイル内の `ledger` 指定先が壊れている場合も、既定台帳が
+正常でも復元テスト記録の雛形を作らず集計も確定として出さず、
+復旧テストの承認提示へも進まず、設定を引き継いだ
+`orina verify` を先に出す (終了コード1・標準出力なし)。
 復元は実行しない
 (手順は `docs/orina-backup-restore-test.md`):
 
@@ -304,7 +376,15 @@ partner で価格検証へ進む。既存 partner の詰まり対応・継続
 → Day 7 / 14 の転記と継続可否) と、生成先を指す
 `partner-kit-check` の1コマンドが出る。生成ファイルは
 雛形のままで、案内は標準出力だけに出る (`--json` の
-標準出力は JSON のまま)。
+標準出力は JSON のまま)。台帳チェーンが切れている導入先では
+`partner-kit-template` は雛形を作らず、終了コード1で止まって
+先に実行する `verify` の1コマンドだけを出す。
+
+台帳チェーンが切れている (`orina verify` が失敗する) 導入先では、
+`partner-kit-check` は転記済みの反応集計 (誤報率・通過条件) を
+確定として出さず、終了コード1で止まって先に実行する `verify` の
+1コマンドだけを出す。設定ファイル内の `ledger` 指定先が壊れている
+場合も、既定台帳が正常であることを理由に集計提示へは進まない。
 
 `partner-kit-check` は partner ごとに、記録上の反応が0のまま
 開始日から何日たったか (反応ゼロ継続、長い順) も出す。導入
@@ -450,6 +530,9 @@ ok→stop の訂正も通る。合計が減る集計・開始日を覆わない
 成功表示には、元の記録ではなく転記先 (`--out` のファイル) を
 指す `partner-kit-check` の1コマンドが添うので、そのまま打って
 転記後の集計を確認する (検証のみで送信はしない)。
+台帳チェーンが切れている導入先では `partner-kit-transcribe` は
+転記ファイルを作らず、終了コード1で止まって先に実行する
+`verify` の1コマンドだけを出す。
 
 Day 7 / 14 の確認リマインドは、記録の開始日から期限
 (開始+7日 / +14日) を計算して下書きを作る。出すのは匿名
@@ -464,6 +547,10 @@ day7 で stopped の partner へ day14 は出さない。
 送信はせず、送信は本人の承認後:
 
     orina partner-kit-reminders --file partner-kit.json
+
+台帳チェーンが切れている導入先では `partner-kit-reminders`
+は確認リマインドの下書きを作らず、終了コード1で止まって
+先に実行する `verify` の1コマンドだけを出す。
 
 巡回へ記録を渡すと、分類ごとの最新記録からバックアップの
 最終成功が24時間超と記録上確定する場合と、復元テストの
@@ -500,7 +587,9 @@ day7 で stopped の partner へ day14 は出さない。
 
     orina patrol --tailnet
 
-未反応の boundary / deny から Discord 通知の下書きを作る。
+未反応の boundary / deny / unknown (判定不明) から Discord
+通知の下書きを作る。判定が読めない観測も unknown として
+未反応に残り、反応で消せる (誤報率の分母は boundary のまま)。
 下書きだけで送信はしない。未反応が無ければ通知文は作らない。
 復元テスト記録・失効先インベントリを渡すと、復元期限・失効先
 確認の古さ等の保守要対応を併記し、要対応だけでも下書きを作る
@@ -567,7 +656,10 @@ other_channel_reapproval_presentation` の
 初回の承認に含めず改めて承認する。
 ready でない経路・下書きなしでは出さず、
 再通知が上限まで送り切った集合では打っても送れないため
-理由だけを出す。間隔内は次に送れる時刻を添え、
+理由だけを出し、`approved_send_renotify_scheduled` も
+false にする (判定不明だけの未反応でも boundary と同じ
+集合として承認後コマンドと再通知予定を出す)。間隔内は
+次に送れる時刻を添え、
 `--force-renotify` は付けない。
 逆に下書きがあるのに送れる形の経路が無いときは、明示した
 置き場 (`--config` / `--ledger` / `--state` / `--baseline`、
@@ -628,8 +720,17 @@ ready でないときは出さず、実送信は本人の承認後で表示自�
 (既定 discord) で、もう一方へは送らない。両方へ送るには
 channel を変えて別々に承認・送信する。この点は `notify-check`
 と `doctor` の表示 (JSON では `both_channels_ready` /
-`send_scope` / `default_send_channel`) でも明示する。
-送れる形 (ready) で未反応の boundary / deny があるときは、
+`send_scope` / `default_send_channel`) でも明示する。両経路
+そろえば不足は無く (JSON では `blockers` が空)、片方だけ
+欠ける場合は不足項目を `blockers` と経路表示で区別するが、
+ready な1経路で送れるため、もう一方の設定を次の一手
+(`next_actions` の `set_or_fix:`) にはしない。台帳の
+チェーン検証が失敗する間は、設定がそろっていても送信可能とは
+出さず (終了コード1、経路ごとの設定のそろいだけを表示)、
+初回送信の手順も出さず、次は `orina verify` だけにする。
+設定ファイル内の `ledger` 指定先が壊れている場合も、既定台帳が
+正常であることを理由に送信可能とは出さない。
+送れる形 (ready) で未反応の boundary / deny / unknown があるときは、
 件数と、明示した置き場 (`--config` / `--ledger` / `--state` /
 `--baseline`。空白入りは引用) と表示言語を引き継ぐ
 `notify-draft` の1コマンドを出す (JSON では `pending_review`)。
@@ -687,9 +788,9 @@ deny を待つ (合成・テスト送信はせず `check` 継続) の選択を
 減ったか確かめる。設定の権限が広い場合は `chmod 600` が手順の
 先頭に来る。明示した `--config` / `--ledger` と表示言語は
 手順のコマンドへ引き継ぐ。ready でなければ手順は出さない
-(JSON では `null`)。ready でも未反応の boundary / deny が
+(JSON では `null`)。ready でも未反応の boundary / deny / unknown が
 0件なら、送る下書きは無いため合成・テスト送信はせず、実
-boundary / deny が記録されるまで初回送信を待つ形と、明示した
+boundary / deny / unknown が記録されるまで初回送信を待つ形と、明示した
 置き場 (`--config` / `--ledger` / `--state` / `--baseline`) を
 引き継ぐ `check` の1コマンドを出す (JSON では `pending` と
 `waiting_for_boundary`、`synthetic_test_send` は `false`。
@@ -719,8 +820,9 @@ boundary / deny が記録されるまで初回送信を待つ形と、明示し�
 場面別結果と場面別違反 (合成トレース) も分類と件数だけで併記し、
 場面別違反の集計が無い旧い集計は未測定として0件と偽らず、合成での
 合格を実地演習の合格とは書かない。演習だけでは静かな週を起こさない。
-boundary への反応は ok / fix / stop の内訳と期間の誤報率を出し、
-同じ所見への訂正は最新申告だけを数える。反応10件未満では誤報率を
+boundary への反応は、SSH接続元と巡回所見のどちらも
+ok / fix / stop の内訳と期間の誤報率へ数え、
+同じ所見への訂正は最新申告だけを数える。反応10件以下では誤報率を
 出さず、下限までの残り件数を示す。未反応は件数だけでなく
 boundary / deny 別の最古経過日数も出し、再通知と打ち切りの
 判断材料にする。記録時刻が読めない・未来の分は経過日数を
@@ -734,7 +836,11 @@ boundary / deny 別の最古経過日数も出し、再通知と打ち切りの
 反応行がある間は未対処の前期間末を未測定として差分を出さない。
 検知ドリルは合成と明記して今の検知率・誤報率だけを出し、前期間の
 記録が無いためドリル差分は未測定とする。partner の転記では形と
-算術だけを確かめ、差分が食い違う集計は止める。
+算術だけを確かめ、差分が食い違う集計は止める。台帳の verify が
+失敗する場合は誤報率を確定表示せず、設定を引き継いだ
+`orina verify` を先に出す。設定ファイル内の ledger 指定先が
+壊れている場合も、既定台帳が正常でもその正常さで集計を出さず
+同じく止める。
 
     orina weekly-summary
     orina weekly-summary --lang en
@@ -745,15 +851,21 @@ boundary / deny 別の最古経過日数も出し、再通知と打ち切りの
 入るのは接続元ハッシュ・集計件数・時刻帯・判定・反応だけで、
 生IP・ユーザー名・ログ本文は含まない。反応 ok はラベル0、
 fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
+deny と判定不明の観測が混ざった場合は全体を止めて分類と
+件数だけを出し、部分CSVは作らない。台帳の verify が失敗する
+場合も、壊れた行より前の観測だけを出さず全体を止め、
+設定を引き継いだ `orina verify` を先に出す。設定ファイル内の
+ledger 指定先が壊れている場合も、既定台帳が正常でもその観測を
+正常な集計として出さず同じく止める。
 書き出しだけで、Drive への配置や送信はしない。
 
     orina export-csv --out aggregates.csv
 
-観測・boundary / deny・未反応の残り・誤報率を、静的 HTML 1枚の
+観測・allow / boundary / deny / unknown・未反応の残り・誤報率を、静的 HTML 1枚の
 ローカルダッシュボードにする。サーバーは立てず、外部リソースも
 読み込まず、公開・送信もしない。表示は分類・件数・task_id だけで、
-誤報率は反応10件未満では非表示。期間内・全期間の ok / fix / stop
-内訳も併記する。未反応は boundary / deny 別の最古経過日数と
+誤報率は反応10件以下では非表示。期間内・全期間の ok / fix / stop
+内訳も併記する。未反応は boundary / deny / unknown (判定不明) 別の最古経過日数と
 各件の経過日数も出し、時刻が読めない・未来の分は不明とする。
 今の未反応集合への通知状態も古さと並べて出し、再通知が
 打ち切り済みなら集合が変わるまで待っても通知が来ないと明示
@@ -767,13 +879,16 @@ fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
 (合成トレース) の場面別結果と場面別違反も分類と件数だけで併記し、
 場面別違反の集計が無い旧い集計は未測定として0件と偽らず、合成での
 合格を実地演習の合格とは書かない (対処は実行しない)。
+設定ファイル内の ledger 指定先が壊れている場合も、既定台帳が
+正常でもその正常さで誤報率入りの HTML を作らず、設定を
+引き継いだ `orina verify` を先に出す (`--out` も作らない)。
 
     orina dashboard --out dashboard.html
     orina dashboard --lang en --out dashboard.html
     orina dashboard --restore-record restore.json --revocation-inventory revocation.json --out dashboard.html
 
 効果指標のスナップショットを1画面に出す。未対処の所見と
-滞留日数、実反応と実誤報率 (反応10件未満では非表示) を台帳の
+滞留日数、実反応と実誤報率 (反応10件以下では非表示) を台帳の
 読み取りだけで出す。未対処件数は巡回所見のルール分類と照合し、
 巡回以外 (SSH接続元) の混在・ルール分類不明・繰り返しの集約で
 分類合計や記録回数と食い違う場合は理由を1行で添える
@@ -786,21 +901,32 @@ fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
 承認文には使える期限時刻 (巡回時刻+2時間、
 `presentable_until` と残り秒数) を添え、過ぎたらその文面を
 使わず巡回で読み直して提示し直す。鮮度切れでは承認文を出さない。提示できるのは直近巡回
-(`patrol-last.json` の巡回時刻) が2時間以内のときだけで、2時間超
-古い・巡回時刻が未測定・未来の時刻ではまだ提示せず、次の手は
+(`patrol-last.json` の巡回時刻) が2時間以内のときだけで、巡回時刻が
+時計ずれ許容 (300秒) 以内の未来なら、時計が進んでいた巡回として
+提示可にし、期限は巡回時刻+2時間へ延ばさず今+2時間までとする
+(`freshness.within_clock_skew`)。2時間超古い・巡回時刻が未測定・
+許容を超える未来の時刻ではまだ提示せず、次の手は
 明示した置き場を引き継ぐ読み直す巡回1コマンドだけを出す
 (`next_approval.reread_next_step`、提示・対処は含めず、読み直して
 鮮度内になってから改めて提示判断。普段 `patrol` に取得先指定を
 付けている場合は同じ指定を付ける。`next_approval.freshness`、
 未知の分類と巡回以外は
-本人判断待ち)。合成ドリルの検知率・誤報率は合成と明記して
+本人判断待ち)。対処承認の提示が無くても未反応があれば、
+反応コードを確認する `notify-draft` の1コマンド (明示した置き場を
+引き継ぐ) と、同じ置き場を引き継ぐ `react` の打ち方を併記する
+(素の react は既定台帳を見るため明示した置き場では使わない)
+(`pending_triage.reaction_next_step`、下書きのみで送信しない)。
+合成ドリルの検知率・誤報率は合成と明記して
 区画を分ける (`--no-drill` で合成区画も未測定にできる)。
 巡回は実行せず、`orina patrol` が台帳の隣へ残した直近巡回の
 記録 (`patrol-last.json`、step 名・取得失敗件数・例外の型名だけ)
 を読み取り、巡回カバー範囲を巡回時刻つきで実測として出す。
 取得失敗や例外のあったステップは劣化として数え、記録が無ければ
 未測定のままにする。Lynis / Atomic Red Team は未測定と出す。台帳が無くても作らず、チェーンが
-切れていれば数字を出さず止まる。送信・対処はしない。
+切れていれば数字を出さず止まる。設定ファイル内の ledger
+指定先が壊れている場合も、既定台帳が正常でもその正常さで
+誤報率を確定表示せず、設定を引き継いだ `orina verify` を
+先に出す。送信・対処はしない。
 `--lang en` で同じ集計を英語表示にできる。
 
     orina metrics
@@ -837,6 +963,12 @@ fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
 
     orina init-config
 
+台帳チェーンが切れている (`orina verify` が失敗する) 導入先では、
+`init-config` は設定の雛形を作り直さず、終了コード1で止まって
+先に実行する `verify` の1コマンドだけを出す。既存設定の `ledger`
+指定先が壊れている場合も、既定台帳が正常でも上書きせず同じく
+`verify` を先に出す。
+
 自分の端末を登録すると、普段のログインは allow になり、
 知らせは異常だけになる。
 
@@ -849,9 +981,9 @@ fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
       "off_hours": [],
       "windows_hosts": [
         {"label": "lenovo", "ssh": "user@100.x.x.x",
-         "known_hosts": "~/.ssh/known_hosts_desktop"},
+         "known_hosts": "~/.ssh/known_hosts_example"},
         {"label": "fmv", "ssh": "user@100.x.x.x",
-         "known_hosts": "~/.ssh/known_hosts_hiroto",
+         "known_hosts": "~/.ssh/known_hosts_fmv",
          "proxy": "python3 /path/to/ts_proxy.py %h %p",
          "identity": "~/.ssh/id_ed25519",
          "expected_offline": true}
@@ -880,4 +1012,4 @@ fix / stop はラベル1、無反応と allow は未ラベル (空欄)。
   時間外の成功は boundary
 - boundary は記録と知らせまで。遮断はしない
 
-誤報率は反応が10件貯まるまで表示しない。
+誤報率は反応が10件を超えるまで表示しない。

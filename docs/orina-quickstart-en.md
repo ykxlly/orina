@@ -82,6 +82,26 @@ so these two commands are normally all you need:
 
 To read from a log file instead (also when journald is unavailable),
 use `orina check --log /var/log/auth.log`. The draft is not sent.
+Even when the ledger named in the config file is the broken one
+and the default ledger is intact, `check` does not append
+observations to the default ledger or advance its state; it shows
+`orina verify` (carrying the config) first. `patrol` behaves the
+same way: it does not append findings to the default ledger or
+advance the patrol record, and shows `orina verify` (carrying the
+config) first. `init` behaves the same way: it does not re-register
+known sources on the strength of the intact default ledger, and
+shows `orina verify` (carrying the config) first. `notify-draft`
+behaves the same way: it does not build a draft or a first-send
+approval presentation from the intact default ledger, and shows
+`orina verify` (carrying the config) first. `notify-send` behaves
+the same way: it does not send, or show a send approval, from the
+intact default ledger, and shows `orina verify` (carrying the
+config) first. This holds for every subcommand: when the ledger
+named in the config file is broken, `verify` itself reports the
+mismatch, `doctor` / `notify-check` report pending as unknown
+and not ready with `verify` as the next step, and every other
+subcommand stops with exit code 1, no stdout, and `verify`
+shown first.
 When `check` finds a boundary, it adds one ready-to-run
 `notify-draft` command carrying over any explicit locations
 (`--config` etc., quoted when they contain spaces), so you do not
@@ -89,7 +109,7 @@ look at a different ledger and conclude there is nothing pending.
 With no boundary, a ready notification channel, and no unreacted
 findings, there is no draft to send, so `check` states that no
 synthetic or test message is sent and the first send waits until
-a real boundary / deny is recorded, while `check` keeps running
+a real boundary / deny / unknown is recorded, while `check` keeps running
 regularly (with `check` / `notify-draft` commands carrying over
 any explicit locations, as in `notify-check` / `doctor` /
 `notify-draft`; when one appears, review it with `notify-draft`
@@ -101,6 +121,14 @@ incomplete.
 Read a Windows machine's OpenSSH event log over SSH:
 
     orina check --windows-ssh user@100.x.x.x
+
+On a standalone Windows machine, read the local
+`OpenSSH/Operational` event log directly (read-only; same
+flag on `init`):
+
+    orina init --windows-event-log
+    orina check --windows-event-log
+    orina schedule-draft --windows-event-log
 
 Run the read-only patrol (listening ports, SSH configuration, pending
 updates, secret-file permissions, ledger integrity). Add `--tailnet`
@@ -114,14 +142,26 @@ unknown finding until accepted with `--accept-tailnet-changes`:
 
     orina patrol
 
-Show the aggregate counts and the false-positive rate:
+Show the aggregate counts and the false-positive rate. The
+observation breakdown is allow / boundary / deny / unknown
+(unreadable verdict), and the parts sum to the observation count.
+Even if the ledger named in the config file is broken while the
+default ledger is intact, the intact default is not used to show a
+confirmed false-positive rate; the `orina verify` command carrying
+the config is shown first instead:
 
     orina report
 
-React to a `boundary` finding. Each notification line carries
+React to a `boundary` finding. Even if the ledger named in the
+config file is broken while the default ledger is intact, the
+reaction is not recorded into the default ledger; the
+`orina verify` command carrying the config is shown first
+instead. Each notification line carries
 a ready-to-run react command with an 8-character code; run it as-is
 (the full task_id also works; ambiguous or unknown codes record
-nothing). `ok` means no problem, `fix` means something needs
+nothing). If you installed with explicit places (`--config` etc.),
+`notify-draft` also prints react commands carrying those places;
+run those instead (the draft body keeps the bare form for sending). `ok` means no problem, `fix` means something needs
 correcting, and `stop` means it is genuinely serious. With `fix`
 you can add the breakdown: `--fix-kind judgment` when the judgment
 itself is wrong, `--fix-kind wording` when the judgment is right
@@ -149,10 +189,20 @@ Verify the ledger hash chain:
     orina verify
 
 `schedule-draft` prints a draft for running check regularly
-(systemd user timer and cron), carrying over the source
-(`--log` / `--journal` / `--since`) and the locations
-(`--config` etc. and `ORINA_HOME`), with numbered install steps.
-It installs nothing; you install one of the two yourself. At the top, one
+(systemd user timer, cron, macOS launchd, and the Windows Task
+Scheduler), carrying over the source (`--log` / `--journal` /
+`--since`) and the locations (`--config` etc. and `ORINA_HOME`),
+with numbered install steps. It installs nothing; you install
+one of the four yourself. macOS and Windows have no journald, so
+for launchd re-run with `--log` pointing at the SSH auth log,
+and for the Task Scheduler re-run with `--windows-event-log`
+(the local OpenSSH/Operational log) or `--log` (a
+journal-sourced draft says so and names both options).
+The Windows draft is Task Scheduler XML: save it as UTF-16 and
+install it with `schtasks /Create /XML` (it runs only while you
+are logged on, and a missed run starts once when the machine is
+next available; `ORINA_HOME`, when set, is passed through
+PowerShell). At the top, one
 command (`before_install_check_command` in JSON) runs the same `check` by
 hand once before installing, with the same source and locations; it records
 to the ledger/state like a normal check but sends no notification and
@@ -160,10 +210,27 @@ installs nothing. At the end,
 one `doctor` command (`after_install_doctor_command` in JSON) confirms
 the setup after installing, carrying over the executable, locations,
 and `ORINA_HOME`. `doctor` does not verify the timer itself; use the
-`list-timers` / `crontab -l` step for that:
+`list-timers` / `crontab -l` / `launchctl print` /
+`schtasks /Query` step for that:
+
+On an install where the ledger chain is broken (`orina verify`
+fails), `schedule-draft` shows no install draft: it stops with
+exit code 1 and shows only the one `verify` command to run first,
+because an installed timer would stop before recording on every
+`check` / `patrol` run. When the ledger named by `ledger` in the
+config file is the broken one, a healthy default ledger does not
+let it proceed to the install draft either.
 
     orina schedule-draft --lang en
     orina schedule-draft --log /var/log/auth.log --interval daily --lang en
+
+With `--patrol`, the draft also covers the read-only patrol (listening
+ports, updates, secret-file permissions, etc.) on the same interval,
+offset from check so they do not record at the same time.
+`--patrol-tailnet` includes first-run baseline acceptance, so add it
+explicitly only after confirming there is no unknown device:
+
+    orina schedule-draft --patrol --lang en
 
 See the whole setup on one screen. The baseline, ledger chain,
 notification settings, and unreacted findings are summarized
@@ -186,8 +253,15 @@ to add the `--log` etc. used for `init` / `check` if the source
 is not the journal. It only prints a draft; installing waits for
 the owner's approval and nothing is sent. Nothing is written or
 sent, and no raw IPs, key fingerprints, or destination values are
-shown — counts and classifications only. Exit code 0 means
-everything is in place, 1 means something is missing. When
+shown — counts and classifications only. The unreacted
+breakdown is deny / boundary / unknown (unreadable decision)
+and sums to the unreacted count (`pending.unknown` in JSON).
+Exit code 0 means
+everything is in place, 1 means something is missing. Even when
+the `ledger` target named in the config file is the broken one, a
+healthy default ledger does not let it proceed to a reaction or
+remediation approval prompt: the unreacted count is unknown and
+the only next step is one `verify` command. When
 everything is in place and there are no unreacted findings, there
 is no draft to send, so `doctor` states that no synthetic or test
 message is sent and the first send waits until a real boundary /
@@ -218,17 +292,24 @@ When in doubt, run this first:
     orina doctor
 
 Measure the detection rate and false-positive rate on synthetic
-attack scenarios. This touches neither real logs nor the ledger,
-and shows the misses, the false alarms, and the trade-off when the
-failure-burst threshold changes. These are synthetic numbers, not
-a real-world detection rate:
+attack scenarios. This touches no real logs and only verifies the
+ledger without rewriting it, and shows the misses, the false
+alarms, and the trade-off when the failure-burst threshold
+changes. These are synthetic numbers, not a real-world detection
+rate. Even when the default ledger is intact, if the `ledger`
+target in the config file is broken, no drill result is shown and
+the config-carrying `orina verify` comes first (exit code 1, no
+stdout):
 
     orina drill
 
 Measure incident-playbook coverage, step order, and unapproved
 execution on synthetic response traces, with violation kinds also
-aggregated by scene (classifications and counts only). This touches neither real
-logs nor the ledger and executes no response action:
+aggregated by scene (classifications and counts only). This touches no real
+logs, only verifies the ledger without rewriting it, and executes no response
+action. Even when the default ledger is intact, if the `ledger` target in the
+config file is broken, no drill result is shown and the config-carrying
+`orina verify` comes first (exit code 1, no stdout):
 
     orina incident-drill --lang en
     orina incident-drill --json
@@ -278,7 +359,10 @@ command to run after filling in the classifications, carrying the
 written path over (write no values; validation executes no
 revocation; with `--out --json`, JSON: `next_step`). Rewriting the
 file and any revocation are yours to do after approval; it executes
-no revocation:
+no revocation. Even when the default ledger is intact, if the `ledger`
+target in the config file is broken, no template is created, no
+revocation checklist is shown as settled, and the config-carrying
+`orina verify` comes first (exit code 1, no stdout):
 
     orina revocation-template --out revocation.json
     orina revocation-check --file revocation.json
@@ -311,7 +395,11 @@ automatically), the same category is still next, and all four
 items stay confirmed. The rest are not part of that approval,
 approval is asked afresh, the pre-deferral presentation is
 never reused, and the actual restore or any deletion waits
-for approval. This
+for approval. Even when the default ledger is intact, if the
+`ledger` target in the config file is broken, no restore-record
+template is created, no summary is shown as settled, and no
+restore-test approval is shown; the config-carrying
+`orina verify` comes first (exit code 1, no stdout). This
 executes no restore; the quarterly restore-test procedure itself
 (isolated target only, overwriting production and deleting
 backups only after the owner's approval, not yet run) is
@@ -392,7 +480,18 @@ steps, stuck records and `setup_minutes`, then the Day 7 / 14
 transcription and continuation) and the single
 `partner-kit-check` command pointing at the generated file.
 The generated file stays a plain template; the guidance is
-stdout only, and `--json` stdout stays pure JSON.
+stdout only, and `--json` stdout stays pure JSON. On an install
+where the ledger chain is broken, `partner-kit-template` makes
+no template: it stops with exit code 1 and shows only the one
+`verify` command to run first.
+
+On an install where the ledger chain is broken (`orina verify`
+fails), `partner-kit-check` does not present the transcribed
+reaction summary (false-positive rate, gates) as settled: it
+stops with exit code 1 and shows only the one `verify` command
+to run first. When the ledger named by `ledger` in the config
+file is the broken one, a healthy default ledger does not let it
+proceed to the summary either.
 
 `partner-kit-check` also lists, per partner, how many days have
 passed since the start date with zero reactions on record
@@ -579,7 +678,10 @@ mode 0600:
 The success message adds the single `partner-kit-check` command
 pointing at the transcription output (the `--out` file, not the
 original record), so run it as shown to check the updated
-aggregate. It only verifies; nothing is sent.
+aggregate. It only verifies; nothing is sent. On an install
+where the ledger chain is broken, `partner-kit-transcribe`
+creates no transcription file: it stops with exit code 1 and
+shows only the one `verify` command to run first.
 
 Day 7 / 14 check-in reminders are drafted from the record's
 start date (due start + 7 days / + 14 days). Only the anonymous
@@ -596,6 +698,10 @@ These are drafts only; nothing is sent, and sending waits for
 the owner's approval:
 
     orina partner-kit-reminders --file partner-kit.json --lang en
+
+Where the ledger chain is broken, `partner-kit-reminders`
+makes no reminder draft: it stops with exit code 1 and shows
+only the one `verify` command to run first.
 
 Passing the record to the patrol adds a finding when the latest
 record per category proves, on the record, that the last
@@ -619,8 +725,12 @@ owner's approval:
 
     orina patrol --revocation-inventory revocation.json
 
-Draft a Discord notification from unreacted `boundary` / `deny`
-findings. This only writes a draft; it does not send anything.
+Draft a Discord notification from unreacted `boundary` / `deny` /
+`unknown` (unreadable decision) findings. An observation whose
+decision cannot be read stays unreacted as `unknown` and can be
+cleared by reacting (the false-positive denominator stays
+`boundary` only). This only writes a draft; it does not send
+anything.
 With nothing unreacted, no draft is produced. Passing a
 restore-test record and a revocation inventory also notes
 maintenance that needs attention, such as a restore-test due
@@ -704,7 +814,10 @@ approval and needs fresh approval. No command
 is shown for a
 channel that is not ready or when there is no draft, and
 when reminders for the set have reached the limit only the
-reason is shown, since running it could not send. Inside the
+reason is shown, since running it could not send, and
+`approved_send_renotify_scheduled` is false (an unknown-only
+unreacted set gets the approved-send command and reminder
+schedule as the same set as boundary). Inside the
 reminder interval the next eligible time is shown and
 `--force-renotify` is not included.
 Conversely, when a draft exists but no ready
@@ -718,7 +831,7 @@ It is not shown when there is no draft or a channel is ready.
 Conversely, when a channel is ready but nothing is unreacted
 and there is no draft, there is nothing to send, so it states
 that no synthetic or test message is sent, the first send
-waits until a real boundary / deny is recorded, and scheduled
+waits until a real boundary / deny / unknown is recorded, and scheduled
 `check` runs should continue, with one `check` command
 carrying any explicit locations (JSON:
 `waiting_for_boundary`, `synthetic_test_send: false`; the
@@ -778,8 +891,20 @@ single channel named by `--channel` (default discord); the other
 channel receives nothing. To reach both, approve and send
 separately per channel. `notify-check` and `doctor` state this
 explicitly (in JSON: `both_channels_ready` / `send_scope` /
-`default_send_channel`). When a channel is ready and unreacted
-boundary / deny findings exist, it shows their count and one
+`default_send_channel`). When both channels are set up there is
+nothing missing (JSON `blockers` is empty); when only one is
+missing, the missing fields are still distinguishable in
+`blockers` and the per-channel display, but setting up the
+other channel is not presented as a next action (`set_or_fix:`
+in `next_actions`), since the one ready channel can send. While
+ledger chain verification fails, even a complete setup is not
+shown as sendable (exit code 1; only per-channel setup completeness
+is shown), no first-send procedure is presented, and the only next
+action is `orina verify`. The same applies when the ledger named
+by `ledger` in the config file is broken, even if the default
+ledger is intact: it is not shown as sendable.
+When a channel is ready and unreacted
+boundary / deny / unknown findings exist, it shows their count and one
 `notify-draft` command carrying any explicit locations
 (`--config` / `--ledger` / `--state` / `--baseline`, quoted when
 they contain spaces) and the display language (JSON:
@@ -807,7 +932,7 @@ owner's choice — include it (review with the `notify-draft`
 command carrying the same records, then after approval send to
 only one channel; no reaction code, so no `react`, and no
 reminder is scheduled) or exclude it and wait for a real
-boundary / deny (no synthetic or test send; keep `check`
+boundary / deny / unknown (no synthetic or test send; keep `check`
 running) (JSON: `maintenance` and `maintenance_only_review`,
 with `included_in_first_send_by_default: false`). Maintenance
 categories not passed stay unmeasured, never "no attention
@@ -895,9 +1020,10 @@ scene (synthetic traces) as classifications and counts only; an
 older total without violations by scene is shown as not measured
 rather than zero, a synthetic pass is not a pass in a live
 exercise, and the drill alone does not wake a quiet week. It also shows the
-ok / fix / stop breakdown of reactions to boundary findings and the
-period false-positive rate, counting only the latest reaction per
-finding; below 10 reactions the rate is hidden and the number still
+ok / fix / stop breakdown of reactions to boundary findings
+(SSH sources and patrol findings alike) and the period
+false-positive rate, counting only the latest reaction per
+finding; at 10 or fewer reactions the rate is hidden and the number still
 needed is shown. Unreacted findings also show the age in days of
 the oldest `boundary` and `deny` finding, as material for deciding
 whether to remind again or stop; findings with an unreadable or
@@ -917,7 +1043,11 @@ not measured and no change is shown. The detection drill is labeled
 synthetic and shows only its current detection and false-alarm
 rates; with no previous-period drill record, the drill change is
 not measured. Partner transcription checks only the shape and
-arithmetic and stops on an inconsistent total:
+arithmetic and stops on an inconsistent total. If ledger
+verification fails, no false-positive rate is shown as settled;
+`orina verify` (carrying the config) is shown first. The same
+applies when the ledger named in the config file is broken, even
+if the default ledger is intact:
 
     orina weekly-summary
     orina weekly-summary --lang en
@@ -931,19 +1061,29 @@ Export aggregate features and reaction labels as CSV (for measuring
 on real data in Colab). It contains only the source hash, aggregate
 counts, hour band, verdict, and reaction — no raw IPs, user names,
 or log text. Reaction `ok` is label 0, `fix` / `stop` is label 1,
-and unreacted or `allow` rows stay unlabeled (blank). This only
-writes the file; placing it on Drive or sending it is not done:
+and unreacted or `allow` rows stay unlabeled (blank). If `deny`
+or unknown-verdict observations are mixed in, the whole export
+stops with only the classification and counts; no partial CSV
+is made. If ledger verification fails, the whole export also
+stops instead of emitting only the observations before the
+broken row, and shows `orina verify` (carrying the config)
+first. The same applies when the ledger named in the config
+file is broken, even if the default ledger is intact: its
+observations are not emitted as a normal aggregate. This only writes the file; placing it on Drive or
+sending it is not done:
 
     orina export-csv --out aggregates.csv
 
 Build a local dashboard as a single static HTML file with
-observations, `boundary` / `deny`, unreacted findings, and the
+observations, `allow` / `boundary` / `deny` / `unknown`,
+unreacted findings, and the
 false-positive rate. No server is started, no external resources
 are loaded, and nothing is published or sent. It shows only
 classifications, counts, and task IDs, and hides the
-false-positive rate below 10 reactions, and shows the ok / fix /
+false-positive rate at 10 or fewer reactions, and shows the ok / fix /
 stop breakdown for both the period and all time. Unreacted findings
-also show the oldest age in days by `boundary` / `deny` and the age
+also show the oldest age in days by `boundary` / `deny` /
+`unknown` and the age
 of each finding; unreadable or future record times are shown as
 unknown. The notification state for the current unreacted set is
 shown next to that age, and exhausted reminders are stated plainly
@@ -961,14 +1101,19 @@ incident-response drill results and violations by scene (synthetic
 traces, classifications and counts only; older totals without
 per-scene violations are shown as not measured, not as zero);
 a synthetic pass is not written
-as a pass in a live exercise, and no response action is executed:
+as a pass in a live exercise, and no response action is executed.
+The same applies when the ledger named in the config file is
+broken, even if the default ledger is intact: no HTML carrying
+the false-positive rate is made from the default ledger's
+soundness, `orina verify` (carrying the config) is shown first,
+and `--out` is not created:
 
     orina dashboard --lang en --out dashboard.html
     orina dashboard --restore-record restore.json --revocation-inventory revocation.json --out dashboard.html
 
 Show an effectiveness-metrics snapshot on one screen. Unaddressed
 findings and their age, plus real reactions and the real
-false-positive rate (hidden below 10 reactions), come from reading
+false-positive rate (hidden at 10 or fewer reactions), come from reading
 the ledger only. The unaddressed count is reconciled against the
 patrol findings by rule; when non-patrol (SSH source) findings,
 an unknown rule, or grouped repeats make it differ from the
@@ -987,15 +1132,27 @@ time plus 2 hours, `presentable_until` and the remaining seconds);
 after that time, do not use that text, re-read with a patrol and
 present it again. When it is stale no approval text is shown. It may be
 presented only when the latest patrol (the patrol time in
-`patrol-last.json`) is within 2 hours; if it is over 2 hours old,
-not measured, or in the future, do not present it yet; the only
+`patrol-last.json`) is within 2 hours; a patrol time up to the
+clock-skew tolerance (300 seconds) in the future counts as a patrol
+recorded while the clock was ahead, and its deadline is now plus
+2 hours, not extended to patrol time plus 2 hours
+(`freshness.within_clock_skew`). If it is over 2 hours old,
+not measured, or further in the future than the tolerance, do not
+present it yet; the only
 next step shown is the one patrol command that re-reads it, carrying
 the locations you named (`next_approval.reread_next_step`;
 presentation and remediation are not included, and the decision is
 made again only after the re-read is fresh; add the same source
 options you normally pass to `patrol`, if any.
 `next_approval.freshness`; unknown rules and
-non-patrol findings wait for an owner decision). The synthetic drill's detection and false-alarm
+non-patrol findings wait for an owner decision). Even when no
+remediation approval is presentable, unreacted findings still get
+the one `notify-draft` command (carrying the locations you named)
+for checking the reaction codes and how to run `react`
+(carrying the same locations; the bare form reads the
+default ledger, so do not use the bare form with explicit locations)
+(`pending_triage.reaction_next_step`; draft only, nothing is sent).
+The synthetic drill's detection and false-alarm
 rates are shown in a separate, clearly synthetic section
 (`--no-drill` leaves that section not measured too). No patrol is run; instead the record of the
 most recent patrol that `orina patrol` leaves next to the ledger
@@ -1005,8 +1162,11 @@ as measured, with the patrol time. Steps with acquisition
 failures or errors count as degraded, and with no record the
 coverage stays not measured. Lynis and Atomic Red Team are shown
 as not measured. A missing ledger is not created, and a broken
-chain stops the command instead of printing numbers. Nothing is
-sent and no response action is taken:
+chain stops the command instead of printing numbers. The same
+applies when the ledger named in the config file is broken, even
+if the default ledger is intact: no false-positive rate is shown
+as settled, and `orina verify` (carrying the config) is shown
+first. Nothing is sent and no response action is taken:
 
     orina metrics --lang en
     orina metrics --no-drill
@@ -1042,6 +1202,13 @@ Configuration is a single JSON file (`~/.orina/config.json`).
 Create a template:
 
     orina init-config
+
+On an install where the ledger chain is broken (`orina verify`
+fails), `init-config` does not recreate the configuration
+template: it stops with exit code 1 and shows only the one
+`verify` command to run first. The same applies when an existing
+configuration's `ledger` target is broken, even if the default
+ledger is healthy: the configuration is not overwritten.
 
 Registering your own devices makes routine logins `allow`, so findings
 are limited to anomalies:
@@ -1081,5 +1248,5 @@ is `boundary`, and one machine being down does not stop the others.
 - `boundary` means a record and a proposal. Orina does not block
   anything; any response requires the operator's approval.
 
-The false-positive rate is not shown until at least 10 reactions have
+The false-positive rate is not shown until more than 10 reactions have
 been recorded.

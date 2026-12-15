@@ -26,7 +26,7 @@ record and a proposal requires the operator's approval.
   ledger integrity. Findings come with a proposed response and a way to
   undo it. Nothing is executed automatically.
 - Measures its own false-positive rate from the operator's reactions
-  (`ok` / `fix` / `stop`). The rate is not shown until at least 10
+  (`ok` / `fix` / `stop`). The rate is not shown until more than 10
   reactions have been recorded, so a small sample is never presented
   as a measured rate.
 

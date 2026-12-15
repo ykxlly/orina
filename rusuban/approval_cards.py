@@ -47,17 +47,19 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
+import stat
 import threading
+import unicodedata
 import uuid
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - 非Unixでは永続化を拒む
-    fcntl = None
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from . import gate, ledger, policy
+from .identity import (  # noqa: F401  (照合は identity が正)
+    _SELF_APPROVER_NAMES, _identity_key, _identity_variants,
+    _is_self_name, _same_identity)
 
 JST = timezone(timedelta(hours=9))
 DEFAULT_APPROVAL_CARDS = os.path.join(
@@ -71,11 +73,7 @@ EFFECT_UNCERTAIN_REASONS = frozenset({
     "timeout", "done_record_failed", "intent_only",
     "handler_outcome_unknown"})
 DEFAULT_TTL_SECONDS = 24 * 60 * 60
-
-# エージェント自身による自己承認を名乗らせない予約名 (proposals と同じ)
-_SELF_APPROVER_NAMES = frozenset(
-    {"rusuban", "bot", "agent", "ai-hayato", "self", "system"})
-
+MAX_CARDS_BYTES = 64 * 1024 * 1024
 
 def _now_dt() -> datetime:
     return datetime.now(JST)
@@ -133,7 +131,7 @@ class ApprovalCards:
     """承認カードの置き場。path を渡すと JSON へ永続化する。"""
 
     def __init__(self, path: str | None = None):
-        if path and fcntl is None:
+        if path and not ledger.locking_available():
             raise RuntimeError(
                 "プロセス間ロックが使えない環境では永続化できない")
         self.path = path
@@ -143,11 +141,41 @@ class ApprovalCards:
             self._cards = self._load()
 
     def _load(self) -> dict[str, ApprovalCard]:
-        """ディスクの現在状態を読む。壊れていれば例外で止める。"""
-        if not self.path or not os.path.exists(self.path):
+        """ディスクの現在状態を読む。壊れていれば例外で止める。
+
+        FIFO・デバイス・ディレクトリへ差し替わった保存先は、素の
+        open が書き手待ちで止まったり上限まで読み続けたりするため、
+        止まらない開き方をして開いた fd で通常ファイルか確かめ、
+        上限つきで読む。保存先・中身は例外文に出さない。
+        """
+        if not self.path:
             return {}
-        with open(self.path, encoding="utf-8") as f:
-            rows = json.load(f)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+            | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(self.path, flags)
+        except FileNotFoundError:
+            return {}
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("承認カードの保存先が通常ファイルでない")
+            if info.st_size > MAX_CARDS_BYTES:
+                raise ValueError("承認カードの保存先が大きすぎる")
+            chunks = []
+            remaining = MAX_CARDS_BYTES + 1
+            while remaining > 0:
+                chunk = os.read(fd, min(remaining, 1024 * 1024))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b"".join(chunks)
+        finally:
+            os.close(fd)
+        if len(data) > MAX_CARDS_BYTES:
+            raise ValueError("承認カードの保存先が大きすぎる")
+        rows = json.loads(data)
         if not isinstance(rows, list):
             raise ValueError("承認カードの形式が壊れている")
         cards: dict[str, ApprovalCard] = {}
@@ -171,13 +199,25 @@ class ApprovalCards:
                 return
             os.makedirs(os.path.dirname(os.path.abspath(self.path)),
                         exist_ok=True)
-            with open(self.path + ".lock", "a+", encoding="utf-8") as lock_f:
-                fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+            # ロック先が FIFO・デバイスへ差し替わっていると素の
+            # open が書き手待ちで止まるため、止まらない開き方を
+            # して通常ファイルか確かめてからロックを取る
+            lock_fd = os.open(
+                self.path + ".lock",
+                os.O_RDWR | os.O_CREAT
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0), 0o600)
+            if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+                os.close(lock_fd)
+                raise ValueError(
+                    "承認カードのロック先が通常ファイルでない")
+            with os.fdopen(lock_fd, "a+", encoding="utf-8") as lock_f:
+                ledger.lock_exclusive(lock_f.fileno())
                 try:
                     self._cards = self._load()
                     yield
                 finally:
-                    fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+                    ledger.unlock(lock_f.fileno())
 
     @staticmethod
     def _from_row(row) -> ApprovalCard:
@@ -209,13 +249,42 @@ class ApprovalCards:
             return
         parent = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(parent, exist_ok=True)
-        tmp = f"{self.path}.{os.getpid()}.{threading.get_ident()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump([asdict(c) for c in self._cards.values()],
-                      f, ensure_ascii=False, indent=1)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.path)
+        # 一時名が pid・スレッドID の予測可能な形だと、先回りで
+        # 置かれた symlink への書き込みで台帳等の別ファイルが
+        # カード JSON で上書きされ、os.replace でカード置き場
+        # 自体がその symlink に化ける。FIFO ではロック保持の
+        # まま止まる。推測できない名で排他作成し、既にある
+        # ものは開かない
+        tmp = None
+        fd = None
+        for _ in range(8):
+            candidate = f"{self.path}.{secrets.token_hex(8)}.tmp"
+            try:
+                fd = os.open(candidate,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except FileExistsError:
+                continue
+            tmp = candidate
+            break
+        if tmp is None:
+            raise OSError("approval cards save failed")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump([asdict(c) for c in self._cards.values()],
+                          f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except BaseException:
+            # 差し替え前の失敗では本体は旧状態のまま。tmp を
+            # 残すと未確定の消費済み状態が置き場に残るため片付ける
+            # (片付け自体の失敗で元の例外を差し替えない)
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
         # ファイル本体の fsync と os.replace だけでは、差し替え後の
         # ディレクトリ登録が停電・クラッシュで旧ファイルへ戻り、
         # 消費済みの承認が承認済みとして復活して再消費できることが
@@ -224,12 +293,7 @@ class ApprovalCards:
         # 差し替え自体は済んでいるため消費済み状態は残る)。
         # 保存先は例外文に出さない
         try:
-            fd = os.open(parent,
-                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            ledger.fsync_directory(parent)
         except OSError:
             raise OSError("承認カードの保存先を固定できない") from None
 
@@ -252,7 +316,17 @@ class ApprovalCards:
                 tightening=None) -> ApprovalCard:
         """boundary の操作について承認カードを作る。何も実行しない。
 
-        同じ操作 (同じダイジェスト) の承認待ちが既にあれば、それを返す。
+        同じ操作 (同じダイジェスト) の承認済み未消費・承認待ちが
+        既にあれば、新しいカードを重ねずそれを返す (承認済みを
+        優先する)。新カードを重ねると古い承認が未消費のまま残り、
+        同じ作用をもう1回実行できる材料になるため。消費済み・
+        却下・期限切れのときだけ新規 pending を作る。ただし同じ
+        ダイジェストの消費済みカードが effect_uncertain を保持中
+        なら新規発行も既存 pending / approved の再利用も止める
+        (reissue_consumed だけ止めても request 経由で同じ作用の
+        新カードを作れば再発行停止を迂回できるため。人の外部
+        確認で解いてから発行する)。期限を過ぎた
+        承認済みは expired へ落として再利用しない。
         tightening を渡すと厳格化 overlay 込みで判定する。厳格化で
         boundary へ落ちた allow 作用 (cache 再生等) にもカードを
         作れるようにするためで、判定を緩める方向には働かない。
@@ -292,13 +366,68 @@ class ApprovalCards:
             expires_at=_fmt(now + timedelta(seconds=ttl_seconds)))
         with self._locked():
             self._expire_stale(now)
-            for existing in self._cards.values():
-                if existing.status == "pending" \
-                        and existing.effect_digest == card.effect_digest:
-                    return copy.deepcopy(existing)
+            # effect_uncertain 保持中は同じ作用の新規発行・再利用
+            # を止める。作用済みか分からないまま新カード
+            # を承認・実行すると二重作用になる
+            if any(c.status == "consumed"
+                   and c.effect_state == "effect_uncertain"
+                   and c.effect_digest == card.effect_digest
+                   for c in self._cards.values()):
+                raise PermissionError(
+                    "effect_uncertain 保持中は同じ作用の承認カードを"
+                    "発行できない (人の外部確認で解いてから)")
+            existing = self._reusable_for_digest(
+                card.effect_digest, now)
+            if existing is not None:
+                return copy.deepcopy(existing)
             self._cards[card.id] = card
             self._save()
             return copy.deepcopy(card)
+
+    def _reusable_for_digest(self, digest: str, now: datetime):
+        """同じダイジェストで再利用できる既存カードを返す。
+
+        ロックの中で呼ぶ。承認済み未消費を承認待ちより優先し、
+        同じ状態では古い順。期限を過ぎた承認済みは expired へ
+        落として保存し、再利用しない (承認待ちの期限切れは
+        _expire_stale が落とす)。消費済み・却下は対象外。
+        """
+        changed = False
+        for existing in self._cards.values():
+            if existing.status == "approved" \
+                    and existing.effect_digest == digest \
+                    and existing.is_expired(now):
+                existing.status = "expired"
+                changed = True
+        if changed:
+            self._save()
+        for status in ("approved", "pending"):
+            rows = [c for c in self._cards.values()
+                    if c.status == status
+                    and c.effect_digest == digest]
+            if rows:
+                rows.sort(key=lambda c: (c.created_at, c.id))
+                return rows[0]
+        return None
+
+    def approved_for(self, op: gate.Operation, *,
+                     now: datetime | None = None):
+        """同じ作用 (同じダイジェスト) の承認済み未消費カードを返す。
+
+        判定が deny へ変わって実行できなかった承認を、boundary
+        へ戻った再試行で同じカードのまま使えるようにするため。
+        新しいカードを重ねて作ると、古い承認が未消費のまま残り
+        同じ作用をもう1回実行できる材料になる。期限切れは
+        expired へ落として返さない。無ければ None。
+        """
+        digest = op.effect_digest()
+        now = now or _now_dt()
+        with self._locked():
+            self._expire_stale(now)
+            existing = self._reusable_for_digest(digest, now)
+            if existing is None or existing.status != "approved":
+                return None
+            return copy.deepcopy(existing)
 
     # --- 承認待ちに出す -------------------------------------------------
 
@@ -668,13 +797,20 @@ class ApprovalCards:
             card = self._cards.get(card_id)
             if card is None or card.status != "pending":
                 raise ValueError(f"承認待ちのカードが無い: {card_id!r}")
-            name = (approver or "").strip()
-            if not name:
+            # 型の検証は状態を変える前に終える。非文字列の reason で
+            # 代入の途中に例外が出ると、保存されていないのにメモリ上
+            # だけ approved になったカードが残り消費できてしまう
+            if not isinstance(approver, str):
                 raise PermissionError("判断には人の名前が必須")
-            if name.casefold() in _SELF_APPROVER_NAMES:
+            if not isinstance(reason, str):
+                raise ValueError("判断の理由は文字列でなければならない")
+            name = approver.strip()
+            if not _identity_key(name):
+                raise PermissionError("判断には人の名前が必須")
+            if _is_self_name(name):
                 raise PermissionError(
                     "エージェント自身による自己承認はできない")
-            if name.casefold() == card.requested_by.casefold():
+            if _same_identity(name, card.requested_by):
                 raise PermissionError("依頼者本人による承認はできない")
             if status == "rejected" and not reason.strip():
                 raise ValueError("却下には理由が必須")
@@ -683,7 +819,20 @@ class ApprovalCards:
             card.decided_by = name
             card.decided_at = _fmt(now)
             card.decision_reason = reason.strip()
-            self._save()
+            try:
+                self._save()
+            except BaseException:
+                # 差し替え前失敗ではファイルは pending のまま、
+                # 差し替え後 (親dir固定) 失敗では判断済みが残る。
+                # メモリだけ判断済みにするとファイルと食い違うため、
+                # 保存済み状態へ読み戻してから元の失敗を上げる
+                # (読み戻し自体の失敗で元の例外を差し替えない)
+                if self.path:
+                    try:
+                        self._cards = self._load()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
             return copy.deepcopy(card)
 
     def approve(self, card_id: str, *, approver: str, reason: str = "",
@@ -717,8 +866,26 @@ class ApprovalCards:
         外・別の根拠へ流用しない。allow 化した操作は承認なしで
         gate へ回し、deny 化・ルール変更は新しい判断を人に求める)。
         tier 未指定は従来どおりダイジェスト・期限・状態だけを見る。
+        ただし承認の素性 (承認者が依頼者・予約名でないこと、
+        作成・判断・期限の時刻が時刻帯つきで読め、作成≦判断≦
+        現在≦期限の順に並ぶこと、人が承認時に見た表示欄
+        (作用・宛先・要約・根拠・巻き戻し可否と方法) が実行
+        対象と一致すること、消費・外部確認の記録がまだ無く
+        根拠参照が文字列のリストであること、同じ作用の
+        承認済みカードが重複しておらず判断後に同じ作用が
+        消費されておらず effect_uncertain 保持中の消費済みが
+        無いこと) は tier の有無によらず常に
+        再検証する。保存先へ手で置いた・書き換えた承認済み
+        カードは _decide を通っていないため、状態とダイジェスト
+        だけでは自己承認・無期限承認・未来日付の判断や、表示と
+        違う作用・宛先への承認、重複承認による二重実行と
+        区別できないためである。
+        tier 指定時は引用ルール (rule_id と rule_quote) も空や
+        不一致を許さず、現行判定の引用と完全一致を要求する。
         """
         now = now or _now_dt()
+        if now.tzinfo is None or now.utcoffset() is None:
+            now = now.replace(tzinfo=JST)
         with self._locked():
             card = self._cards.get(card_id)
             if card is None:
@@ -726,6 +893,36 @@ class ApprovalCards:
             if card.status != "approved":
                 raise PermissionError(
                     f"承認済みでないカードは使えない: {card.status}")
+            decided_by = card.decided_by.strip() \
+                if isinstance(card.decided_by, str) else ""
+            requested_by = card.requested_by.strip() \
+                if isinstance(card.requested_by, str) else ""
+            def _aware(value):
+                if not isinstance(value, str) or not value.strip():
+                    return None
+                try:
+                    parsed = datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+                if parsed.tzinfo is None \
+                        or parsed.utcoffset() is None:
+                    return None
+                return parsed
+
+            created_at = _aware(card.created_at)
+            decided_at = _aware(card.decided_at)
+            expires_at = _aware(card.expires_at)
+            if not _identity_key(decided_by) \
+                    or not _identity_key(requested_by) \
+                    or _is_self_name(decided_by) \
+                    or _same_identity(decided_by, requested_by) \
+                    or created_at is None or decided_at is None \
+                    or expires_at is None \
+                    or not created_at <= decided_at <= now \
+                    or decided_at > expires_at:
+                raise PermissionError(
+                    "承認の素性が確認できないカードは使えない "
+                    "(承認者・判断時刻・期限の再検証)")
             if card.is_expired(now):
                 card.status = "expired"
                 self._save()
@@ -733,6 +930,81 @@ class ApprovalCards:
             if op.effect_digest() != card.effect_digest:
                 raise PermissionError(
                     "承認した操作と違う (作用・宛先・内容の変更)")
+            # 人が承認時に見た表示欄が実行対象と一致するか。
+            # ダイジェストが合っていても、作用・宛先の表示が
+            # 違う・要約や根拠が空のカードは、request を通って
+            # いない組み立てであり、承認の対象表示と実行が
+            # 食い違ったまま通さない
+            destination = (op.scope.strip()
+                           if isinstance(op.scope, str) else "") \
+                or (op.target.strip()
+                    if isinstance(op.target, str) else "")
+            if card.action != op.action \
+                    or card.destination != destination \
+                    or not isinstance(card.summary, str) \
+                    or not card.summary.strip() \
+                    or not isinstance(card.reason, str) \
+                    or not card.reason.strip() \
+                    or not isinstance(card.reversible, bool) \
+                    or (card.reversible
+                        and not (isinstance(card.rollback_plan, str)
+                                 and card.rollback_plan.strip())):
+                raise PermissionError(
+                    "承認カードの表示欄が実行対象と一致しない "
+                    "(作用・宛先・要約・根拠・巻き戻しの再検証)")
+            # 承認済みの段階では、消費・外部確認・effect_uncertain
+            # の記録はまだ無いはずであり、根拠参照は文字列の
+            # リスト、判断理由は文字列のはずである。既に消費済み
+            # の記録や実行済みの確認が付いた承認済みカードは
+            # _decide / consume を通っていない組み立てであり、
+            # 二重実行の材料にしない
+            if card.consumed_by != "" or card.consumed_at != "" \
+                    or card.recovery_outcome != "" \
+                    or card.recovery_confirmed_by != "" \
+                    or card.recovery_confirmed_at != "" \
+                    or card.recovery_reason != "" \
+                    or card.recovery_task_id != "" \
+                    or card.effect_state != "" \
+                    or card.effect_uncertain_reason != "" \
+                    or card.effect_uncertain_at != "" \
+                    or not isinstance(card.decision_reason, str) \
+                    or not isinstance(card.evidence, list) \
+                    or not all(isinstance(e, str)
+                               for e in card.evidence):
+                raise PermissionError(
+                    "承認カードの段階記録が承認済みの形と一致しない "
+                    "(消費・外部確認・根拠参照の再検証)")
+            # 同じ作用の承認済みカードがもう1枚ある・判断より後に
+            # 同じ作用が既に消費されている・effect_uncertain を
+            # 保持中の消費済みがある場合は使えない。request は
+            # 同じダイジェストの既存カードを再利用して重ねず、
+            # effect_uncertain 保持中は新規発行も止めるため、
+            # 手で置いた重複承認で同じ作用を2回実行させない。
+            # 消費後に改めて依頼・承認されたカードは判断時刻が
+            # 前の消費より後になるため通る (同じ秒は区別できない
+            # ため止めない)。期限を過ぎただけの承認済みは
+            # 重複として数えない
+            for other in self._cards.values():
+                if other.id == card.id \
+                        or other.effect_digest != card.effect_digest:
+                    continue
+                if other.status == "approved":
+                    other_expires = _aware(other.expires_at)
+                    if other_expires is None or other_expires > now:
+                        raise PermissionError(
+                            "同じ作用の承認済みカードが重複している")
+                elif other.status == "consumed":
+                    if other.effect_state == "effect_uncertain":
+                        raise PermissionError(
+                            "effect_uncertain 保持中は同じ作用の"
+                            "承認を使えない "
+                            "(人の外部確認で解いてから)")
+                    other_consumed = _aware(other.consumed_at)
+                    if other_consumed is None \
+                            or other_consumed > decided_at:
+                        raise PermissionError(
+                            "同じ作用はこの承認の判断後に既に"
+                            "消費されている (古い重複承認)")
             if not (consumer or "").strip():
                 raise PermissionError("消費には実行者の名前が必須")
             if tier is not None:
@@ -753,7 +1025,8 @@ class ApprovalCards:
                         "実行直前の再検証で allow になっており"
                         "承認は不要 (消費せず gate で実行する): "
                         f"{decision.rule_id}")
-                if card.rule_id and decision.rule_id != card.rule_id:
+                if decision.rule_id != card.rule_id \
+                        or decision.rule_quote != card.rule_quote:
                     raise PermissionError(
                         "実行直前の再検証で引用ルールが変わっている"
                         f"ため承認を使えない: {card.rule_id} -> "
@@ -822,7 +1095,7 @@ class ApprovalCards:
         よく、そちらも保持を解く。
         """
         name = (confirmed_by or "").strip()
-        if not name or name.casefold() in _SELF_APPROVER_NAMES:
+        if not _identity_key(name) or _is_self_name(name):
             raise PermissionError("結果の確認には人の名前が必須")
         if outcome not in ("executed", "not_executed"):
             raise ValueError("結果は executed / not_executed のどちらか")
@@ -837,7 +1110,7 @@ class ApprovalCards:
                 raise PermissionError(
                     "effect_uncertain を保持していないカードは"
                     "この経路では解けない")
-            if name.casefold() == card.requested_by.casefold():
+            if _same_identity(name, card.requested_by):
                 raise PermissionError("依頼者本人による確認はできない")
             if card.recovery_outcome \
                     and card.recovery_outcome != outcome:
@@ -995,7 +1268,7 @@ class ApprovalCards:
         冪等に返し、食い違う結果への書き換えは受け付けない。
         """
         name = (confirmed_by or "").strip()
-        if not name or name.casefold() in _SELF_APPROVER_NAMES:
+        if not _identity_key(name) or _is_self_name(name):
             raise PermissionError("結果の確認には人の名前が必須")
         if outcome not in ("executed", "not_executed"):
             raise ValueError("結果は executed / not_executed のどちらか")
@@ -1023,7 +1296,7 @@ class ApprovalCards:
             card = self._cards.get(card_id)
             if card is None or card.status != "consumed":
                 raise ValueError(f"消費済みカードが無い: {card_id!r}")
-            if name.casefold() == card.requested_by.casefold():
+            if _same_identity(name, card.requested_by):
                 raise PermissionError("依頼者本人による確認はできない")
             if card.recovery_outcome:
                 if card.recovery_outcome != outcome:
@@ -1068,7 +1341,7 @@ class ApprovalCards:
         approved カードがあればそれを返し、二重に作らない。
         """
         name = (confirmed_by or "").strip()
-        if not name or name.casefold() in _SELF_APPROVER_NAMES:
+        if not _identity_key(name) or _is_self_name(name):
             raise PermissionError("未実行の確認には人の名前が必須")
         if not (confirmation_reason or "").strip():
             raise ValueError("未実行を確認した理由が必須")
@@ -1142,6 +1415,8 @@ class ApprovalCards:
 # カードは証明にしない (証明自体が再利用可能な許可証になるため)。
 
 PROOF_SCHEMA = "orin.approval-proof.v1"
+# 証明は短い14欄だけ。読み込み上限はこの大きさで足りる
+MAX_PROOF_BYTES = 1024 * 1024
 _PROOF_FIELDS = (
     "schema", "card_id", "action", "destination", "effect_digest",
     "rule_id", "requested_by", "approver", "decided_at", "expires_at",
@@ -1236,23 +1511,68 @@ def verify_proof(proof, *, key, op: gate.Operation | None = None) -> dict:
 
 
 def write_proof_file(path: str, card: ApprovalCard, *, key) -> dict:
-    """証明を JSON ファイルへ書く。既存ファイルは上書きしない。"""
+    """証明を JSON ファイルへ書く。既存ファイルは上書きしない。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    本体だけでは新規証明のディレクトリ登録が停電・クラッシュで
+    消え、承認証明が無かったことになりうる。固定に失敗したら
+    成功にしない (書き出し先は例外文に出さない)。
+    """
     proof = build_proof(card, key=key)
+    parent = os.path.dirname(os.path.abspath(path))
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(proof, f, ensure_ascii=False, indent=1, sort_keys=True)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError("承認証明の書き出し先を固定できない") from None
     return proof
 
 
 def verify_proof_file(path: str, *, key,
                       op: gate.Operation | None = None) -> dict:
-    """証明ファイルを読んでオフライン検証する。"""
+    """証明ファイルを読んでオフライン検証する。
+
+    証明ファイルが FIFO・デバイスへ差し替わっていると素の open
+    は書き手待ちで止まり (合成で実測: 3秒で戻らない)、巨大な
+    ファイルでは上限なくメモリへ入る。カード置き場の読みと
+    同じく止まらない開き方で通常ファイルか確かめ、上限つきで
+    読む。読めない・壊れている場合は理由を malformed に寄せ、
+    パス・中身は出さない。
+    """
+    malformed = {"valid": False, "reason": "malformed"}
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(path, encoding="utf-8") as f:
-            proof = json.load(f)
+        fd = os.open(path, flags)
     except (OSError, ValueError):
-        return {"valid": False, "reason": "malformed"}
+        return malformed
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) \
+                or info.st_size > MAX_PROOF_BYTES:
+            return malformed
+        chunks = []
+        remaining = MAX_PROOF_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return malformed
+    finally:
+        os.close(fd)
+    if len(data) > MAX_PROOF_BYTES:
+        return malformed
+    try:
+        proof = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return malformed
     return verify_proof(proof, key=key, op=op)
