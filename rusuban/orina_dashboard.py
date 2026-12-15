@@ -1,6 +1,6 @@
 """Orina のローカルダッシュボード試作 (静的 HTML 1枚)。
 
-検証済み台帳から、観測件数・boundary / deny・未反応の残り・
+検証済み台帳から、観測件数・allow / boundary / deny / unknown・未反応の残り・
 誤報率を1枚の HTML にまとめる。サーバーは立てず、外部リソース
 も読み込まず、スクリプトも入れない。生成したファイルを本人が
 手元で開く形だけを想定し、公開・送信はしない。
@@ -11,7 +11,7 @@
 (feedback と同じ物差し)。チェーンが切れている間は作らない。
 反応は期間内・全期間とも ok / fix / stop の内訳を出し、
 boundary への最新申告だけで数える (週次サマリと同じ物差し)。
-未反応は boundary / deny 別の最古経過日数と各件の経過日数も
+未反応は boundary / deny / unknown 別の最古経過日数と各件の経過日数も
 出し、再通知と打ち切りの判断材料にする。記録時刻が読めない・
 未来の分は経過日数を確定せず不明として出す。今の未反応集合への
 通知状態 (未送信・間隔待ち・再通知可・打ち切り済み) も古さと
@@ -46,7 +46,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 from . import (feedback, guardian, ledger, orina_incident_drill,
-               orina_notify,
+               orina_notify, orina_patrol,
                orina_restore_record, orina_revocation, orina_weekly,
                policy)
 
@@ -70,26 +70,43 @@ def _check_lang(lang):
 
 
 def _daily(rows, days, now):
-    """直近 days 日の日別観測件数 (allow / boundary / deny)。"""
-    end_date = now.date()
-    dates = [end_date - timedelta(days=offset)
-             for offset in range(days - 1, -1, -1)]
+    """期間内の日別観測件数 (allow / boundary / deny / unknown)。
+
+    対象 (SSH・巡回)・期間の窓・時計ずれ許容は週次サマリと
+    同じ物差しにし、日別合計が期間の観測数と一致するように
+    する。窓の端が日付をまたぐ分は、その日付の行として出す
+    (初日・最終日は部分日になる)。判定が読めない観測は
+    unknown へ入れ、観測数から落とさない。
+    """
+    start = now + timedelta(seconds=1) - timedelta(days=days)
+    end = now + timedelta(
+        seconds=1 + ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
+    dates = []
+    date = start.date()
+    last_date = (end - timedelta(microseconds=1)).date()
+    while date <= last_date:
+        dates.append(date)
+        date += timedelta(days=1)
     buckets = {date: Counter() for date in dates}
     for row in rows:
         if not isinstance(row, dict):
             continue
-        if row.get("action") not in (guardian.ACTION,):
+        if row.get("action") not in (guardian.ACTION,
+                                     orina_patrol.ACTION):
             continue
         ts = orina_weekly._parse_ts(row.get("ts"))
-        if ts is None or ts.date() not in buckets or ts > now:
+        if ts is None or not start <= ts < end:
             continue
         verdict = row.get("decision")
-        if verdict in (policy.ALLOW, policy.BOUNDARY, policy.DENY):
-            buckets[ts.date()][verdict] += 1
+        if verdict not in (policy.ALLOW, policy.BOUNDARY,
+                           policy.DENY):
+            verdict = "unknown"
+        buckets[ts.date()][verdict] += 1
     return [{"date": date.isoformat(),
              "allow": buckets[date].get(policy.ALLOW, 0),
              "boundary": buckets[date].get(policy.BOUNDARY, 0),
-             "deny": buckets[date].get(policy.DENY, 0)}
+             "deny": buckets[date].get(policy.DENY, 0),
+             "unknown": buckets[date].get("unknown", 0)}
             for date in dates]
 
 
@@ -130,6 +147,7 @@ def build_dashboard(rows, *, days: int = DEFAULT_DAYS, now=None,
         "allow": weekly["allow"],
         "boundary": weekly["boundary"],
         "deny": weekly["deny"],
+        "unknown": weekly.get("unknown", 0),
         "delta": weekly["delta"],
         "reactions": weekly["reactions"],
         "period_false_positive": weekly["false_positive"],
@@ -147,15 +165,18 @@ def build_dashboard(rows, *, days: int = DEFAULT_DAYS, now=None,
         "daily": _daily(rows, days, now),
         "false_positive": {
             "observations": report["observations"],
+            "allow": report.get("allow", 0),
             "boundary": report["boundary"],
+            "deny": report.get("deny", 0),
+            "unknown": report.get("unknown", 0),
             "reacted": report["reacted"],
             "reactions": report["reactions"],
             "false_positives": report["false_positives"],
             "fix_kinds": dict(report.get("fix_kinds") or {}),
             "needed_for_rate": max(
-                0, feedback.MIN_RATE_SAMPLE - report["reacted"]),
+                0, guardian.MIN_RATE_SAMPLE - report["reacted"]),
             "rate": report["false_positive_rate"],
-            "min_sample": feedback.MIN_RATE_SAMPLE,
+            "min_sample": guardian.MIN_RATE_SAMPLE,
             "by_rule": {
                 rule: dict(counts)
                 for rule, counts in report["by_rule"].items()
@@ -225,7 +246,7 @@ _TEXT = {
         "note": "記録のみで、遮断・設定変更・外部送信はしていない。"
                 "対処は承認後に行う。このファイルは公開していない。",
         "observations": "観測", "vs_prev": "前期間比",
-        "pending_card": "未反応の boundary / deny",
+        "pending_card": "未反応の boundary / deny / unknown",
         "fp_heading": "誤報率 (全期間)", "fp_rate": "誤報率",
         "fp_detail": "boundary {boundary}件のうち反応あり {reacted}件、"
                      "誤報 (ok) {false_positives}件。反応は",
@@ -237,7 +258,7 @@ _TEXT = {
         "fp_fix_kinds": "fix の内訳 (全期間): 判定 {judgment}件 / "
                         "文面 {wording}件 / 未分類 {unspecified}件",
         "rule": "ルール", "no_reaction": "未反応",
-        "daily_heading": "日別観測 (SSH集計)", "date": "日付",
+        "daily_heading": "日別観測 (SSH・巡回)", "date": "日付",
         "total": "合計",
         "new_rules": "前期間に無かったルール", "none": "なし",
         "undated": "時刻が読めない行{undated}件・未来の行{future}件は"
@@ -254,7 +275,7 @@ _TEXT = {
         "maintenance_heading": "復元テスト・失効先確認",
         "maintenance_note": "復元・失効・差し替えの実行はしていない。"
                             "対処は承認後に行う。",
-        "pending_heading": "未反応の boundary / deny",
+        "pending_heading": "未反応の boundary / deny / unknown",
         "pending_oldest": "未反応{pending}件{note}",
         "pending_age_unmeasured": "未反応の経過日数: 未測定 "
                                   "(集計が無いため、古くないとは言わない)",
@@ -264,7 +285,7 @@ _TEXT = {
         "age_days": "経過日数", "age_unknown": "不明",
         "verdict": "判定", "subject": "対象分類", "counts": "件数",
         "repeats": "記録回数",
-        "no_pending": "未反応の boundary / deny はない",
+        "no_pending": "未反応の boundary / deny / unknown はない",
         "hidden": "ほか{hidden}件は表示していない。",
         "no_boundary": "boundary の記録はまだない",
         "footer": "表示は分類・件数・task_id だけ。生の IP・"
@@ -283,7 +304,7 @@ _TEXT = {
                 "taken only after approval. This file is not "
                 "published.",
         "observations": "Observations", "vs_prev": "vs previous period",
-        "pending_card": "Unreacted boundary / deny",
+        "pending_card": "Unreacted boundary / deny / unknown",
         "fp_heading": "False-positive rate (all time)",
         "fp_rate": "False-positive rate",
         "fp_detail": "{reacted} of {boundary} boundary findings have "
@@ -300,7 +321,7 @@ _TEXT = {
                         "judgment {judgment} / wording {wording} / "
                         "unspecified {unspecified}",
         "rule": "Rule", "no_reaction": "No reaction",
-        "daily_heading": "Daily observations (SSH aggregates)",
+        "daily_heading": "Daily observations (SSH and patrol)",
         "date": "Date", "total": "Total",
         "new_rules": "Rules not seen in the previous period",
         "none": "none",
@@ -322,7 +343,7 @@ _TEXT = {
         "maintenance_note": "No restore, revocation, or replacement "
                             "was executed. Actions are taken only "
                             "after approval.",
-        "pending_heading": "Unreacted boundary / deny",
+        "pending_heading": "Unreacted boundary / deny / unknown",
         "pending_oldest": "{pending} unreacted{note}",
         "pending_age_unmeasured": "Age of unreacted findings: "
                                   "not measured (no totals, so they "
@@ -334,7 +355,7 @@ _TEXT = {
         "age_days": "Age (days)", "age_unknown": "unknown",
         "verdict": "Verdict", "subject": "Subject class",
         "counts": "Counts", "repeats": "Times recorded",
-        "no_pending": "No unreacted boundary / deny findings",
+        "no_pending": "No unreacted boundary / deny / unknown findings",
         "hidden": "{hidden} more are not shown.",
         "no_boundary": "No boundary findings recorded yet",
         "footer": "Classifications, counts, and task IDs only. No "
@@ -434,15 +455,18 @@ def render_html(payload: dict, lang=None) -> str:
             reacted=period_fp.get("reacted", 0))
     max_daily = max(
         (day["allow"] + day["boundary"] + day["deny"]
+         + day.get("unknown", 0)
          for day in payload["daily"]), default=0)
     daily_rows = []
     for day in payload["daily"]:
-        total = day["allow"] + day["boundary"] + day["deny"]
+        total = (day["allow"] + day["boundary"] + day["deny"]
+                 + day.get("unknown", 0))
         width = round(100 * total / max_daily) if max_daily else 0
         daily_rows.append(
             f"<tr><td>{_esc(day['date'])}</td>"
             f"<td>{day['allow']}</td><td>{day['boundary']}</td>"
             f"<td>{day['deny']}</td>"
+            f"<td>{day.get('unknown', 0)}</td>"
             f'<td><span class="bar" style="width:{width}%"></span>'
             f"</td></tr>")
     pending_rows = []
@@ -541,10 +565,14 @@ td:last-child {{ min-width: 10rem; }}
 <div class="cards">
 <div class="card"><div class="num">{payload['observations']}</div>
 {_esc(t['observations'])} ({_esc(t['vs_prev'])} {_signed(delta['observations'])})</div>
+<div class="card"><div class="num">{payload.get('allow', 0)}</div>
+allow ({_esc(t['vs_prev'])} {_signed(delta.get(policy.ALLOW, 0))})</div>
 <div class="card"><div class="num">{payload['boundary']}</div>
 boundary ({_esc(t['vs_prev'])} {_signed(delta[policy.BOUNDARY])})</div>
 <div class="card"><div class="num">{payload['deny']}</div>
 deny ({_esc(t['vs_prev'])} {_signed(delta[policy.DENY])})</div>
+<div class="card"><div class="num">{payload.get('unknown', 0)}</div>
+unknown ({_esc(t['vs_prev'])} {_signed(delta.get('unknown', 0))})</div>
 <div class="card"><div class="num">{payload['pending']}</div>
 {_esc(t['pending_card'])}</div>
 </div>
@@ -560,7 +588,7 @@ deny ({_esc(t['vs_prev'])} {_signed(delta[policy.DENY])})</div>
 </table>
 <h2>{_esc(t['daily_heading'])}</h2>
 <table>
-<tr><th>{_esc(t['date'])}</th><th>allow</th><th>boundary</th><th>deny</th><th>{_esc(t['total'])}</th></tr>
+<tr><th>{_esc(t['date'])}</th><th>allow</th><th>boundary</th><th>deny</th><th>unknown</th><th>{_esc(t['total'])}</th></tr>
 {''.join(daily_rows)}
 </table>
 <p class="note">{_esc(t['new_rules'])}: {new_rules}.
@@ -621,7 +649,18 @@ def dashboard_from_ledger(path: str = ledger.DEFAULT_LEDGER, *,
 
 
 def write_html(path: str, text: str) -> None:
-    """0600 で書き出す。既存ファイルは上書きしない。"""
+    """0600 で書き出す。既存ファイルは上書きしない。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    固定に失敗したら成功にしない (書き出し先は例外文に出さない)。
+    """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError("ダッシュボード書き出し先を固定できない") from None

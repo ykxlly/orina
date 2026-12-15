@@ -10,7 +10,7 @@ ok / fix / stop の件数と fix の内訳 (判定 / 文面 / 未分類)、
 未知キー・値らしき文字列・分類外の値・チェックリストと
 詰まり記録の食い違いを、値を文面へ出さずに拒否する
 (fail-closed)。未開始の placeholder は導入完了にも反応にも
-数えず、誤報率は反応10件未満では出さない。送信・公開・
+数えず、誤報率は反応10件以下では出さない。送信・公開・
 対処の実行はしない。
 """
 
@@ -19,7 +19,22 @@ import json
 import os
 import re
 import shlex
+import stat
 import statistics
+from . import ledger
+
+# weekly-summary の期間は日本時間の日付で出る。転記側の
+# 「今日」はJST日付と端末現地日の遅い方にする。遅れた地域では
+# JST当日が、進んだ地域 (UTC+14等) では現地当日の開始日が
+# 未来扱いで拒否されないため。
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _today_date(moment=None):
+    """日付のみ項目の「今日」はJST日付と端末現地日の遅い方。"""
+    if moment is None:
+        moment = datetime.datetime.now().astimezone()
+    return max(moment.astimezone(JST).date(), moment.date())
 
 SCHEMA_VERSION = 1
 MAX_BYTES = 64 * 1024
@@ -27,7 +42,7 @@ MAX_PARTNERS = 50
 MAX_STUCK = 100
 SETUP_LIMIT_MINUTES = 30
 REACTION_TARGET = 30
-FALSE_POSITIVE_FLOOR = 10
+FALSE_POSITIVE_FLOOR = 11  # 反応10件超で表示
 # 反応ゼロがこの日数以上続いたら声かけ下書きの対象にする。
 ZERO_REACTION_OUTREACH_DAYS = 7
 # 次回 partner へ先に渡す事前チェックは、上位3分類まで。
@@ -301,7 +316,7 @@ def _as_of_date(as_of):
             raise KitError("as_of は YYYY-MM-DD で書く") from None
     if as_of is not None and not isinstance(as_of, datetime.date):
         raise KitError("as_of は YYYY-MM-DD で書く")
-    return as_of or datetime.date.today()
+    return as_of or _today_date()
 
 
 def validate(data, as_of=None) -> dict:
@@ -552,11 +567,15 @@ def _stuck_next_action(step, category, lang):
                 "config permissions, the `chmod 600` it shows "
                 "is yours to run.",
             "notification_setup":
-                "Please run `orina notify-check` and fix only "
-                "the missing or malformed item names it "
-                "reports. Do not send tokens or destination "
-                "values, and do not send a real notification "
-                "yet; check `orina notify-draft` first.",
+                "Please run `orina notify-check`. One ready "
+                "channel (Discord or LINE) is enough; the "
+                "other channel is not required. Only if "
+                "neither is ready, fix the missing or "
+                "malformed item names for the one channel "
+                "you choose. Do not send tokens or "
+                "destination values, and do not send a real "
+                "notification yet; check `orina "
+                "notify-draft` first.",
             "other":
                 "Please reply with only the step name and which "
                 "kind of error it was, in one line. Do not send "
@@ -627,10 +646,14 @@ def _stuck_next_action(step, category, lang):
             "出たら、表示される `chmod 600` の実行はそちらで"
             "お願いします。",
         "notification_setup":
-            "`orina notify-check` で不足・形違いの項目名だけを"
-            "確認して直してください。トークンや送信先の値は"
-            "送らず、実送信はまだしないでください。直ったら "
-            "`orina notify-draft` で下書きを確認してください。",
+            "`orina notify-check` を確認してください。"
+            "Discord か LINE のどちらか1経路が送れる形なら"
+            "足り、もう一方の設定は必須ではありません。"
+            "どちらも送れない場合だけ、選んだ1経路の"
+            "不足・形違いの項目名を直してください。"
+            "トークンや送信先の値は送らず、実送信はまだ"
+            "しないでください。`orina notify-draft` で"
+            "下書きを確認してください。",
         "other":
             "詰まった段階名と、どんな種類のエラーかを一言だけ"
             "返してください。生ログ・IP・秘密情報の値は送ら"
@@ -699,8 +722,10 @@ def _checklist_item(step, category, lang):
                 "the item names and states it reports.",
             "notification_setup":
                 "For notifications, run `orina notify-check` "
-                "first and check `orina notify-draft` before "
-                "any real send.",
+                "first; one ready channel (Discord or LINE) "
+                "is enough and the other is not required. "
+                "Check `orina notify-draft` before any real "
+                "send.",
             "other":
                 "If anything stops, note only the step name "
                 "and the kind of error.",
@@ -751,9 +776,11 @@ def _checklist_item(step, category, lang):
             "設定後は `orina doctor` を実行し、表示される"
             "項目名と状態だけを直してください。",
         "notification_setup":
-            "通知は先に `orina notify-check` で不足を確認し、"
-            "実送信の前に `orina notify-draft` で下書きを"
-            "見てください。",
+            "通知は先に `orina notify-check` を確認して"
+            "ください。Discord か LINE のどちらか1経路が"
+            "送れる形なら足り、もう一方は必須では"
+            "ありません。実送信の前に `orina notify-draft` "
+            "で下書きを見てください。",
         "other":
             "止まったら、段階名とエラーの種類だけを控えて"
             "ください。",
@@ -2569,7 +2596,7 @@ def render_reminders(data, as_of=None, within_days=2, lang="ja"):
 # 分類・件数・日付だけのこの形で、転記では反応件数しか読まない。
 WEEKLY_KEYS = ("lang", "changed", "summary", "days",
                "period_start", "period_end", "observations",
-               "allow", "boundary", "deny", "reactions",
+               "allow", "boundary", "deny", "unknown", "reactions",
                "false_positive", "new_rules", "pending", "pending_age",
                "pending_renotify",
                "delta",
@@ -2589,6 +2616,29 @@ def _check_no_secret_like_deep(value) -> None:
             _check_no_secret_like_deep(item)
 
 
+def _check_observation_counts(weekly) -> None:
+    """weekly 見出しの内訳合計が観測数と合うか確かめる。
+
+    unknown (判定不明) のある集計では allow / boundary / deny /
+    unknown の合計が observations と一致しない集計を止める。
+    unknown の無い旧集計は通す (判定不明が内訳から漏れる形の
+    ため、合計では確かめられない)。
+    """
+    if "unknown" not in weekly:
+        return
+    values = {}
+    for key in ("observations", "allow", "boundary", "deny",
+                "unknown"):
+        value = _int_or_none(weekly.get(key), key, 0, 10 ** 6)
+        if value is None:
+            raise KitError("weekly 集計の観測内訳が整数でない")
+        values[key] = value
+    if values["observations"] != (
+            values["allow"] + values["boundary"]
+            + values["deny"] + values["unknown"]):
+        raise KitError("weekly 集計の観測内訳が観測数と食い違う")
+
+
 def _check_pending_age(weekly) -> None:
     """weekly 集計の pending_age が分類と件数だけの形か確かめる。
 
@@ -2598,12 +2648,17 @@ def _check_pending_age(weekly) -> None:
     pending_age = weekly.get("pending_age")
     if pending_age is None:
         return
-    if not isinstance(pending_age, dict) or set(pending_age) != {
-            "boundary", "deny", "unknown_time", "oldest_age_days"}:
+    # unknown (判定不明) を含む現行形と、含まない旧集計の両方を通す
+    if not isinstance(pending_age, dict) or set(pending_age) not in (
+            {"boundary", "deny", "unknown_time", "oldest_age_days"},
+            {"boundary", "deny", "unknown",
+             "unknown_time", "oldest_age_days"}):
         raise KitError("weekly 集計の pending_age の形が違う")
     total = unknown_total = 0
     oldest = []
-    for verdict in ("boundary", "deny"):
+    for verdict in ("boundary", "deny", "unknown"):
+        if verdict not in pending_age:
+            continue
         part = pending_age[verdict]
         if not isinstance(part, dict) or set(part) != {
                 "count", "oldest_age_days", "unknown_time"}:
@@ -2807,6 +2862,7 @@ def apply_weekly_reactions(data, slot, weekly, as_of=None) -> dict:
     if not isinstance(weekly, dict) or set(weekly) - set(WEEKLY_KEYS):
         raise KitError("weekly 集計の形が違う")
     _check_no_secret_like_deep(weekly)
+    _check_observation_counts(weekly)
     _check_pending_age(weekly)
     _check_pending_renotify(weekly)
     _check_effectiveness_delta(weekly)
@@ -2859,7 +2915,7 @@ def apply_weekly_reactions(data, slot, weekly, as_of=None) -> dict:
                 or abs(rate - counts["ok"] / total) > 1e-9):
             raise KitError("weekly 集計の誤報率が内訳と食い違う")
     elif rate is not None:
-        raise KitError("反応10件未満で誤報率が出ている集計は使わない")
+        raise KitError("反応10件以下で誤報率が出ている集計は使わない")
     try:
         period_start = datetime.date.fromisoformat(
             weekly["period_start"])
@@ -2874,11 +2930,17 @@ def apply_weekly_reactions(data, slot, weekly, as_of=None) -> dict:
             not in (days - 1, days)):
         raise KitError("weekly 集計の期間と days が食い違う")
     started = datetime.date.fromisoformat(partner["started_on"])
-    if period_start > started or period_end < started:
+    effective_as_of = _as_of_date(as_of)
+    # 開始日が現地当日でJST期間末日の翌日になる場合 (UTC+14等) は
+    # 期間が開始直前までを覆っているものとして転記を許す。
+    covers_start = period_start <= started <= period_end or (
+        started == period_end + datetime.timedelta(days=1)
+        and started <= effective_as_of)
+    if not covers_start:
         raise KitError(
             "weekly 集計の期間が開始日を覆っていない。"
             "--days を増やして出し直す")
-    if period_end > (as_of or datetime.date.today()):
+    if period_end > effective_as_of:
         raise KitError("weekly 集計の期間が未来になっている")
     if total < sum(partner["reactions"].values()):
         raise KitError(
@@ -2897,10 +2959,34 @@ def _no_duplicate_keys(pairs):
     return out
 
 
+def _read_raw(path: str) -> bytes:
+    """記録の生バイトを読む。通常ファイル以外は読まない。
+
+    置き場が FIFO・デバイスへ差し替わっていると素の open は
+    書き手待ちで止まる (合成で実測: 3秒で戻らない)。止まらない
+    開き方で通常ファイルか確かめてから上限+1まで読む。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("記録が通常ファイルでない")
+        chunks, total = [], 0
+        while total <= MAX_BYTES:
+            chunk = os.read(fd, MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _load_json(path: str):
     try:
-        with open(path, "rb") as f:
-            raw = f.read(MAX_BYTES + 1)
+        raw = _read_raw(path)
     except OSError as exc:
         raise KitError(
             f"記録を読めない ({type(exc).__name__})") from None
@@ -2929,12 +3015,24 @@ def load_weekly(path: str) -> dict:
 
 
 def write_kit(path: str, data) -> None:
-    """検証済み記録を 0600・上書き禁止で書く。"""
+    """検証済み記録を 0600・上書き禁止で書く。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    固定に失敗したら成功にしない (書き出し先は例外文に出さない)。
+    """
     text = json.dumps(validate(data), ensure_ascii=False,
                       indent=2) + "\n"
+    parent = os.path.dirname(os.path.abspath(path))
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError(
+            "partner kit書き出し先を固定できない") from None
 
 
 def write_template(path: str) -> None:

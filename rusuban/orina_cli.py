@@ -10,10 +10,14 @@ import getpass
 from datetime import datetime, timedelta
 import json
 import os
+import plistlib
 import shlex
+import stat
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
 
-from . import (approval_cards, feedback, gate, guardian, ledger, orina_dashboard, orina_drill,
+from . import (approval_cards, feedback, gate, guardian, identity, ledger, orina_dashboard, orina_drill,
                policy,
                orina_export, orina_incident_drill, orina_metrics,
                orina_notify,
@@ -52,6 +56,26 @@ class ConfigError(ValueError):
     """設定ファイルが読めない・形が違う。値は文面へ出さない。"""
 
 
+def _write_config_template(path: str) -> None:
+    """設定の雛形を 0600・O_EXCL で書く。既存は上書きしない。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    固定に失敗したら成功にしない (書き出し先は例外文に出さない)。
+    """
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(CONFIG_TEMPLATE, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError("設定ファイルの書き出し先を固定できない") from None
+
+
 def _no_duplicate_keys(pairs):
     out = {}
     for key, value in pairs:
@@ -61,11 +85,35 @@ def _no_duplicate_keys(pairs):
     return out
 
 
+def _read_config_raw(path: str) -> bytes:
+    """設定ファイルの生バイトを読む。通常ファイル以外は読まない。
+
+    置き場が FIFO・デバイスへ差し替わっていると素の open は
+    書き手待ちで止まる (合成で実測: 5秒で戻らない)。止まらない
+    開き方で通常ファイルか確かめてから上限+1まで読む。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("設定ファイルが通常ファイルでない")
+        chunks, total = [], 0
+        while total <= CONFIG_MAX_BYTES:
+            chunk = os.read(fd, CONFIG_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def load_config(path: str) -> dict:
     """設定 JSON を検証して返す。相対パスは設定ファイルの場所基準。"""
     try:
-        with open(path, "rb") as f:
-            raw = f.read(CONFIG_MAX_BYTES + 1)
+        raw = _read_config_raw(path)
     except OSError as exc:
         raise ConfigError(
             f"設定ファイルを読めない ({type(exc).__name__})") from None
@@ -399,9 +447,9 @@ def _check_waiting(args, payload, ledger_path,
         "Discord" if channel == "discord" else "LINE"
         for channel in waiting["ready_channels"])
     return ("待機: 今回の check で boundary は無く、未反応の "
-            "boundary / deny は0件で、通知は送れる形 "
+            "boundary / deny / unknown は0件で、通知は送れる形 "
             f"({labels})。合成・テスト送信はせず、実 "
-            "boundary / deny が記録されるまで初回送信は"
+            "boundary / deny / unknown が記録されるまで初回送信は"
             "待つ。check の定期実行を続ける "
             f"({waiting['check_command']}。取得先が journal "
             "でなければ今回使った --log 等を付ける)。出たら "
@@ -746,6 +794,51 @@ def _render_notify_draft_setup_check(args, payload) -> str:
             f"ここでは送信しない): {command}\n")
 
 
+def _notify_draft_local_react(args, payload):
+    """明示した置き場でそのまま打てる react コマンド一覧。
+
+    下書き本文の react 行は送信対象のため置き場のパスを入れず
+    素の形のままにする (digest も変えない)。ただし明示した
+    置き場 (--config 等) で導入した相手が本文の素のコマンドを
+    そのまま打つと既定の台帳を見て「台帳にない」で止まるため、
+    notify-draft のローカル表示・JSON にだけ置き場を引き継ぐ
+    形を併記する。表示に出た分 (shown) だけを対象にし、
+    下書きに入れていない分は作らない。送信はしない。
+    """
+    prefix = ["orina"]
+    for flag in ("config", "ledger", "state", "baseline"):
+        value = getattr(args, flag, "")
+        if value:
+            prefix += [f"--{flag}", value]
+    if len(prefix) == 1 or not payload.get("draft"):
+        return []
+    commands = []
+    for part in payload["draft"].split("`orina react ")[1:]:
+        code = part[:orina_notify.REACT_CODE_LEN]
+        if len(code) == orina_notify.REACT_CODE_LEN and all(
+                c in "0123456789abcdef" for c in code):
+            commands.append(shlex.join(
+                prefix + ["react", code, "ok|fix|stop"]))
+    return commands[:payload.get("shown", len(commands))]
+
+
+def _render_notify_draft_local_react(args, payload) -> str:
+    """置き場つき react コマンドを下書き本文の外に表示する。"""
+    commands = payload.get("local_react_commands") or []
+    if not commands:
+        return ""
+    if args.lang == "en":
+        head = ("React from this machine with the places you "
+                "specified (the draft above keeps the bare form "
+                "for sending; nothing is sent here):")
+    else:
+        head = ("この端末で反応する場合は明示した置き場つきで"
+                "打つ (上の下書き本文は送信用に素の形のまま。"
+                "ここでは送信しない):")
+    return head + "\n" + "\n".join(
+        f"  {command}" for command in commands) + "\n"
+
+
 def _notify_draft_waiting(args, payload):
     """ready でも未反応0件なら、実 boundary 待ちの形を返す。
 
@@ -789,19 +882,19 @@ def _render_notify_draft_waiting(args, payload) -> str:
     if not waiting:
         return ""
     if args.lang == "en":
-        return ("waiting: no unreacted boundary / deny, so "
+        return ("waiting: no unreacted boundary / deny / unknown, so "
                 "there is no draft to send. Do not send a "
                 "synthetic or test message; the first send "
-                "waits until a real boundary / deny is "
+                "waits until a real boundary / deny / unknown is "
                 f"recorded. Keep running check regularly "
                 f"({waiting['check_command']}; if the source "
                 "is not the journal, add the --log etc. used "
                 "for init / check). When one appears, review "
                 f"it with {waiting['draft_command']} and send "
                 "only after the owner's approval\n")
-    return ("待機: 未反応の boundary / deny は0件で、送る"
+    return ("待機: 未反応の boundary / deny / unknown は0件で、送る"
             "下書きは無い。合成・テスト送信はせず、実 "
-            "boundary / deny が記録されるまで初回送信は"
+            "boundary / deny / unknown が記録されるまで初回送信は"
             f"待つ。check の定期実行を続ける "
             f"({waiting['check_command']}。取得先が "
             "journal でなければ init / check で使った "
@@ -825,6 +918,416 @@ def _transcribe_success_next_step(out_path) -> str:
             f"検証のみで送信していない): {command}\n")
 
 
+# init が登録する永続化・供給網の入口。旧 baseline には後から
+# 増えた入口のキーが無く、巡回はその入口で沈黙する (未登録は
+# 「変化なし」ではない)。--upgrade は不足キーだけを足す。
+# (baselineキー, 表示名, --no-* の属性, guardian の取得関数,
+#  Windows単体でも登録するか)
+_PERSISTENCE_REGISTRATIONS = (
+    ("known_user_units", "systemd user ユニット",
+     "no_user_units", "user_unit_hashes", False),
+    ("known_crontab", "crontab 行",
+     "no_crontab", "crontab_hashes", False),
+    ("known_shell_rc", "シェル起動行",
+     "no_shell_rc", "shell_rc_hashes", False),
+    ("known_autostart", "autostart 項目",
+     "no_autostart", "autostart_hashes", False),
+    ("known_git_config", "git 実行系キー",
+     "no_git_config", "git_config_hashes", False),
+    ("known_environment_d", "environment.d 危険変数",
+     "no_environment_d", "environment_d_hashes", False),
+    ("known_ssh_config", "SSH 設定実行系指令",
+     "no_ssh_config", "ssh_config_hashes", True),
+    ("known_dbus_services", "D-Bus サービス実行系行",
+     "no_dbus_services", "dbus_service_hashes", False),
+    ("known_desktop_entries", "デスクトップ項目実行系行",
+     "no_desktop_entries", "desktop_entry_hashes", False),
+    ("known_python_startup", "Python 起動時実行",
+     "no_python_startup", "python_startup_hashes", False),
+    ("known_native_messaging", "Native Messaging ホスト定義",
+     "no_native_messaging", "native_messaging_hashes", False),
+    ("known_fish_startup", "fish 起動ファイル",
+     "no_fish_startup", "fish_startup_hashes", False),
+    ("known_gradle_init", "Gradle 初期化スクリプト",
+     "no_gradle_init", "gradle_init_hashes", True),
+    ("known_editor_startup", "エディタ起動ファイル",
+     "no_editor_startup", "editor_startup_hashes", False),
+    ("known_terminal_startup", "tmux/screen 起動ファイル",
+     "no_terminal_startup", "terminal_startup_hashes", False),
+    ("known_credential_exec", "クラウドCLI資格情報の実行系設定",
+     "no_credential_exec", "credential_exec_hashes", True),
+    ("known_session_startup", "ログイン時起動スクリプト",
+     "no_session_startup", "session_startup_hashes", False),
+    ("known_systemd_generators", "systemd user generator",
+     "no_systemd_generators", "systemd_generators_hashes",
+     False),
+    ("known_package_config", "パッケージ取得先設定",
+     "no_package_config", "package_config_hashes", True),
+    ("known_alt_shell_startup",
+     "PowerShell・Nushell 等の起動ファイル",
+     "no_alt_shell_startup", "alt_shell_startup_hashes",
+     True),
+    ("known_windows_autostart",
+     "Windows 自動起動項目",
+     "no_windows_autostart", "windows_autostart_hashes",
+     True),
+    ("known_windows_tasks",
+     "Windows タスク定義",
+     "no_windows_tasks", "windows_tasks_hashes",
+     True),
+    ("known_windows_services",
+     "Windows サービス登録",
+     "no_windows_services", "windows_services_hashes",
+     True),
+    ("known_windows_registry_persistence",
+     "Windows レジストリ永続化項目",
+     "no_windows_registry_persistence",
+     "windows_registry_persistence_hashes", True),
+    ("known_windows_wmi_persistence",
+     "Windows WMI イベント購読",
+     "no_windows_wmi_persistence",
+     "windows_wmi_persistence_hashes", True),
+    ("known_ld_preload", "ld.so.preload・検索パス",
+     "no_ld_preload", "ld_preload_hashes", False),
+    ("known_system_cron", "システム cron 項目",
+     "no_system_cron", "system_cron_hashes", False),
+    ("known_system_units", "システム systemd ユニット",
+     "no_system_units", "system_unit_hashes", False),
+    ("known_pam_config", "PAM 設定項目",
+     "no_pam_config", "pam_config_hashes", False),
+    ("known_sudoers_config", "sudoers 設定項目",
+     "no_sudoers_config", "sudoers_config_hashes", False),
+    ("known_privileged_accounts", "特権アカウント項目",
+     "no_privileged_accounts",
+     "privileged_account_hashes", False),
+    ("known_udev_rules", "udev ルール項目",
+     "no_udev_rules", "udev_rule_hashes", False),
+    ("known_kernel_module_config",
+     "カーネルモジュール設定項目",
+     "no_kernel_module_config",
+     "kernel_module_config_hashes", False),
+    ("known_apt_config", "apt 設定項目",
+     "no_apt_config", "apt_config_hashes", False),
+    ("known_system_shell_startup",
+     "システム共通シェル起動項目",
+     "no_system_shell_startup",
+     "system_shell_startup_hashes", False),
+    ("known_ca_trust", "CA信頼アンカー項目",
+     "no_ca_trust", "ca_trust_hashes", False),
+    ("known_name_resolution", "名前解決設定項目",
+     "no_name_resolution", "name_resolution_hashes", False),
+    ("known_system_package_repos",
+     "システムパッケージ取得先項目",
+     "no_system_package_repos",
+     "system_package_repos_hashes", False),
+    ("known_system_generators",
+     "システム systemd generator 項目",
+     "no_system_generators",
+     "system_generators_hashes", False),
+    ("known_polkit_rules", "polkit ルール項目",
+     "no_polkit_rules", "polkit_rules_hashes", False),
+    ("known_network_hooks", "ネットワークフック項目",
+     "no_network_hooks", "network_hooks_hashes", False),
+    ("known_logrotate_config", "logrotate 設定項目",
+     "no_logrotate_config", "logrotate_config_hashes", False),
+    ("known_sysctl_config", "sysctl 設定項目",
+     "no_sysctl_config", "sysctl_config_hashes", False),
+    ("known_sysv_init", "SysV init 項目",
+     "no_sysv_init", "sysv_init_hashes", False),
+    ("known_tmpfiles_sysusers",
+     "tmpfiles/sysusers 設定項目",
+     "no_tmpfiles_sysusers",
+     "tmpfiles_sysusers_hashes", False),
+    ("known_boot_hooks", "起動イメージ生成フック項目",
+     "no_boot_hooks", "boot_hooks_hashes", False),
+    ("known_boot_loader", "ブートローダー設定項目",
+     "no_boot_loader", "boot_loader_hashes", False),
+    ("known_motd_scripts", "MOTD スクリプト項目",
+     "no_motd_scripts", "motd_scripts_hashes", False),
+    ("known_binfmt_config", "binfmt 設定項目",
+     "no_binfmt_config", "binfmt_config_hashes", False),
+    ("known_scheduled_jobs", "at/incron 項目",
+     "no_scheduled_jobs", "scheduled_jobs_hashes", False),
+    ("known_launchd_jobs", "launchd 項目",
+     "no_launchd_jobs", "launchd_jobs_hashes", False),
+    ("known_audit_config", "監査設定項目",
+     "no_audit_config", "audit_config_hashes", False),
+    ("known_syslog_config", "ログデーモン設定項目",
+     "no_syslog_config", "syslog_config_hashes", False),
+    ("known_firewall_config", "ファイアウォール設定項目",
+     "no_firewall_config", "firewall_config_hashes", False),
+    ("known_vpn_config", "VPN 設定項目",
+     "no_vpn_config", "vpn_config_hashes", False),
+    ("known_fail2ban_config", "fail2ban 設定項目",
+     "no_fail2ban_config", "fail2ban_config_hashes",
+     False),
+    ("known_cloud_init_config", "cloud-init 設定項目",
+     "no_cloud_init_config", "cloud_init_config_hashes",
+     False),
+    ("known_container_runtime_config",
+     "コンテナ実行基盤設定項目",
+     "no_container_runtime_config",
+     "container_runtime_config_hashes", False),
+    ("known_mail_config", "メール転送設定項目",
+     "no_mail_config", "mail_config_hashes", False),
+    ("known_web_server_config", "Webサーバー設定項目",
+     "no_web_server_config", "web_server_config_hashes",
+     False),
+    ("known_database_config", "DBサーバー設定項目",
+     "no_database_config", "database_config_hashes",
+     False),
+    ("known_directory_service_config", "ディレクトリ認証設定項目",
+     "no_directory_service_config", "directory_service_config_hashes",
+     False),
+    ("known_display_manager_config",
+     "ディスプレイマネージャー設定項目",
+     "no_display_manager_config",
+     "display_manager_config_hashes", False),
+    ("known_file_sharing_config",
+     "ファイル共有設定項目",
+     "no_file_sharing_config",
+     "file_sharing_config_hashes", False),
+    ("known_proxy_config", "プロキシ設定項目",
+     "no_proxy_config", "proxy_config_hashes", False),
+    ("known_dns_server_config", "DNSサーバー設定項目",
+     "no_dns_server_config", "dns_server_config_hashes",
+     False),
+    ("known_dhcp_server_config", "DHCPサーバー設定項目",
+     "no_dhcp_server_config", "dhcp_server_config_hashes",
+     False),
+    ("known_time_sync_config", "時刻同期設定項目",
+     "no_time_sync_config", "time_sync_config_hashes",
+     False),
+    ("known_backup_config", "バックアップ設定項目",
+     "no_backup_config", "backup_config_hashes",
+     False),
+    ("known_monitoring_config", "監視設定項目",
+     "no_monitoring_config", "monitoring_config_hashes",
+     False),
+    ("known_message_broker_config",
+     "メッセージ基盤設定項目",
+     "no_message_broker_config",
+     "message_broker_config_hashes", False),
+    ("known_ci_runner_config",
+     "CIランナー設定項目",
+     "no_ci_runner_config",
+     "ci_runner_config_hashes", False),
+    ("known_mac_policy_config",
+     "強制アクセス制御設定項目",
+     "no_mac_policy_config",
+     "mac_policy_config_hashes", False),
+    ("known_package_signing_keys",
+     "パッケージ署名鍵項目",
+     "no_package_signing_keys",
+     "package_signing_key_hashes", False),
+    ("known_account_defaults",
+     "アカウント既定値項目",
+     "no_account_defaults",
+     "account_defaults_hashes", False),
+    ("known_mount_config",
+     "マウント設定項目",
+     "no_mount_config",
+     "mount_config_hashes", False),
+    ("known_openssl_config",
+     "OpenSSL設定項目",
+     "no_openssl_config",
+     "openssl_config_hashes", False),
+    ("known_gnupg_config",
+     "GnuPG設定項目",
+     "no_gnupg_config",
+     "gnupg_config_hashes", True),
+    ("known_ssh_host_trust",
+     "SSHホスト信頼項目",
+     "no_ssh_host_trust",
+     "ssh_host_trust_hashes", True),
+    ("known_http_client_config",
+     "HTTPクライアント設定項目",
+     "no_http_client_config",
+     "http_client_config_hashes", True),
+    ("known_browser_extensions",
+     "ブラウザ拡張機能項目",
+     "no_browser_extensions",
+     "browser_extensions_hashes", True),
+    ("known_ide_extensions",
+     "IDE拡張機能項目",
+     "no_ide_extensions",
+     "ide_extensions_hashes", True),
+    ("known_mcp_servers",
+     "MCPサーバー項目",
+     "no_mcp_servers",
+     "mcp_servers_hashes", True),
+    ("known_agent_hooks",
+     "AIエージェントhooks項目",
+     "no_agent_hooks",
+     "agent_hooks_hashes", True),
+    ("known_agent_permissions",
+     "AIエージェント権限項目",
+     "no_agent_permissions",
+     "agent_permissions_hashes", True),
+    ("known_agent_instructions",
+     "AIエージェント指示項目",
+     "no_agent_instructions",
+     "agent_instructions_hashes", True),
+    ("known_dev_autoexec",
+     "開発ツール自動実行項目",
+     "no_dev_autoexec",
+     "dev_autoexec_hashes", True),
+    ("known_kubeconfig_trust",
+     "kubeconfig接続先項目",
+     "no_kubeconfig_trust",
+     "kubeconfig_trust_hashes", True),
+    ("known_helm_repos",
+     "Helmリポジトリ項目",
+     "no_helm_repos",
+     "helm_repos_hashes", True),
+    ("known_terraform_config",
+     "Terraform CLI設定項目",
+     "no_terraform_config",
+     "terraform_config_hashes", True),
+    ("known_ansible_config",
+     "Ansible設定項目",
+     "no_ansible_config",
+     "ansible_config_hashes", True),
+    ("known_vagrant_config",
+     "Vagrant設定項目",
+     "no_vagrant_config",
+     "vagrant_config_hashes", True),
+    ("known_packer_plugins",
+     "Packerプラグイン項目",
+     "no_packer_plugins",
+     "packer_plugins_hashes", True),
+)
+
+
+def _authorized_key_paths_for_registration(args):
+    """登録対象の authorized_keys 置き場を返す。
+
+    戻り値は存在するファイルのリスト (空は「置き場は分かるが
+    鍵ファイルが無い」= 0件として登録できる)。sshd 設定が
+    読めず置き場を特定できない場合は None を返し、登録自体を
+    見送る (空で登録して「鍵なし」を既知にしない)。
+    """
+    key_paths = list(args.authorized_keys)
+    if key_paths:
+        return key_paths
+    configured = orina_patrol.authorized_keys_paths_from_sshd(
+        os.path.expanduser("~"))
+    if isinstance(configured, list):
+        return [p for p in configured if os.path.exists(p)]
+    defaults = [os.path.expanduser(os.path.join("~", ".ssh", name))
+                for name in ("authorized_keys",
+                             "authorized_keys2")]
+    existing = [p for p in defaults if os.path.exists(p)]
+    if configured is None:
+        return existing
+    # 設定が読めない。既定の置き場に実物があればそれを登録し、
+    # 無ければ置き場不明として見送る
+    return existing or None
+
+
+def _init_upgrade(args, out, err, baseline_path) -> int:
+    """既存 baseline へ不足している入口の登録だけを足す。
+
+    既存キーは値も含めて一切変えない。現在の状態を既知として
+    承認する操作なので、件数だけを出し (--dry-run で事前確認
+    できる)、ハッシュ・中身は出さない。取得に失敗したら
+    部分書き込みをせず止める。
+    """
+    if not os.path.exists(baseline_path):
+        err.write("ベースラインが無い。先に orina init で作る\n")
+        return 2
+    try:
+        # 形の検証は load_baseline に任せ、未知キーも含めて
+        # 元の内容をそのまま引き継ぐため生JSONも読む。生読みも
+        # 素の open にしない (検証と生読みの間に FIFO・デバイスへ
+        # 差し替えられると書き手待ちで止まり、巨大なファイルでは
+        # 上限なくメモリへ入るため、guardian と同じ通常ファイル
+        # 確認＋64MiB上限つき読みを通す。途中で消えた場合は
+        # dict でない値が返り、下の形確認で止まる)
+        guardian.load_baseline(baseline_path)
+        baseline = guardian._load_json_store(
+            baseline_path, "guardian ベースラインが壊れている")
+    except (OSError, ValueError):
+        err.write("ベースラインが読めない。形を確認する\n")
+        return 1
+    if not isinstance(baseline, dict):
+        err.write("ベースラインが読めない。形を確認する\n")
+        return 1
+    additions = {}
+    # 鍵+オプションの組も旧 baseline には無い。置き場が
+    # 特定できるときだけ足し、特定できなければ未登録のまま
+    # 明示する (空で登録して「鍵なし」を既知にしない)
+    skipped = []
+    if ("known_authorized_key_entries" not in baseline
+            and not args.no_authorized_keys):
+        key_paths = _authorized_key_paths_for_registration(args)
+        if key_paths is not None:
+            try:
+                entries, _skipped = \
+                    guardian.authorized_key_entry_hashes(key_paths)
+            except (OSError, ValueError) as exc:
+                err.write("公開鍵ファイルが読めない "
+                          f"({type(exc).__name__})。場所と読み取り"
+                          "権限を確認するか、"
+                          "--no-authorized-keys で外す\n")
+                return 1
+            additions["known_authorized_key_entries"] = (
+                "authorized_keys の鍵+オプション", entries)
+        else:
+            skipped.append("authorized_keys の鍵+オプション")
+    for key, label, no_attr, collector, windows_ok in \
+            _PERSISTENCE_REGISTRATIONS:
+        if key in baseline or getattr(args, no_attr, False):
+            continue
+        if os.name == "nt" and not windows_ok:
+            continue
+        try:
+            collect = getattr(guardian, collector)
+            if key == "known_user_units":
+                unit_dirs = list(
+                    getattr(args, "user_unit_dir", []) or [])
+                values = collect(unit_dirs if unit_dirs else None)
+            else:
+                values = collect()
+        except (OSError, ValueError) as exc:
+            err.write(f"{label}が読めない "
+                      f"({type(exc).__name__})。形を確認するか、"
+                      f"--{no_attr.replace('_', '-')} で外す\n")
+            return 1
+        additions[key] = (label, values)
+    if not additions:
+        out.write("不足している登録は無い。書き込んでいない\n")
+        if skipped:
+            out.write("未登録のまま: " + "、".join(skipped)
+                      + " (置き場を特定できない)\n")
+        return 0
+    summary = " / ".join(
+        f"{label} {len(values)} 件"
+        for label, values in additions.values())
+    if getattr(args, "dry_run", False):
+        out.write(f"追加予定: {summary}\n"
+                  "現在の状態を既知として登録する。"
+                  "--dry-run のため書き込んでいない\n")
+        if skipped:
+            out.write("未登録のまま: " + "、".join(skipped)
+                      + " (置き場を特定できない)\n")
+        return 0
+    for key, (_label, values) in additions.items():
+        baseline[key] = values
+    try:
+        guardian.replace_baseline(baseline_path, baseline)
+    except OSError as exc:
+        err.write(f"ベースラインを差し替えられない ({exc})\n")
+        return 1
+    out.write(f"登録を追加した: {summary}\n"
+              "既存の登録は変えていない。"
+              "次回巡回からこの入口の追加・書き換えを検知する\n")
+    if skipped:
+        out.write("未登録のまま: " + "、".join(skipped)
+                  + " (置き場を特定できない)\n")
+    return 0
+
+
 def _init(args, out, err) -> int:
     """orina init: 手書き JSON なしで導入できる形にする。
 
@@ -841,15 +1344,43 @@ def _init(args, out, err) -> int:
         except ConfigError as exc:
             err.write(f"{exc}\n")
             return 2
-        baseline_path = _paths(args, config)[2]
+        ledger_path, _state, baseline_path = _paths(args, config)
     else:
         # 雛形の相対パスは設定ファイルの場所基準になるため、
         # baseline も同じ場所へ置く
+        config_dir = os.path.dirname(os.path.abspath(config_path))
+        ledger_path = args.ledger or os.path.join(
+            config_dir, "ledger.jsonl")
         baseline_path = args.baseline or os.path.join(
-            os.path.dirname(os.path.abspath(config_path)),
-            "guardian-baseline.json")
+            config_dir, "guardian-baseline.json")
+    # 台帳チェーンが切れている導入先では、既知接続元を登録
+    # し直さない。ベースラインや設定が消えていても、改変された
+    # 台帳の横で初期化して記録の連続性を偽らない
+    # (check / patrol と同じ fail-closed。台帳が無い新規導入は通る)
+    if not ledger.verify(ledger_path)["ok"]:
+        # 設定内の ledger 指定先が壊れている場合も、既定台帳の
+        # 正常さで既知接続元を登録し直さず、設定を引き継いだ
+        # verify を先に出す (check / patrol と同じ fail-closed)
+        prefix = ["orina"]
+        for flag in ("config", "ledger"):
+            value = getattr(args, flag, "")
+            if value:
+                prefix += [f"--{flag}", value]
+        verify_command = shlex.join(prefix + ["verify"])
+        err.write(
+            "台帳チェーンが切れているため初期化しない。"
+            f"先に verify を実行する: {verify_command}\n")
+        return 1
+    if getattr(args, "dry_run", False) and not getattr(
+            args, "upgrade", False):
+        err.write("--dry-run は --upgrade と一緒に使う\n")
+        return 2
+    if getattr(args, "upgrade", False):
+        return _init_upgrade(args, out, err, baseline_path)
     if os.path.exists(baseline_path):
-        err.write("ベースラインが既にある。上書きしない\n")
+        err.write("ベースラインが既にある。上書きしない"
+                  " (不足している入口の登録だけ足すなら "
+                  "init --upgrade、事前確認は --dry-run)\n")
         return 2
     # 詰まりの分類 (partner-kit の stuck) へ対応付く形で案内する。
     # 取得先ごとに分けないと、journal が無い環境でも --log の
@@ -861,48 +1392,1710 @@ def _init(args, out, err) -> int:
                   f"({type(exc).__name__})。ファイルの場所と"
                   "読み取り権限を確認する\n")
         return 1
-    if args.journal or not args.log:
+    if getattr(args, "windows_event_log", False):
+        try:
+            events += guardian.collect_windows_event_log()
+        except (OSError, ValueError) as exc:
+            err.write("Windowsイベントログ "
+                      "(OpenSSH/Operational) が読めない "
+                      f"({type(exc).__name__})。Windows上で"
+                      "実行しているか、OpenSSH Server の"
+                      "イベントログが有効か確認する\n")
+            return 1
+    if args.journal or (not args.log
+                        and not getattr(args, "windows_event_log",
+                                        False)):
         try:
             events += guardian.collect_journal(args.since)
         except (OSError, ValueError) as exc:
             err.write("journald の sshd ログが読めない "
                       f"({type(exc).__name__})。"
-                      "orina init --log <認証ログ> で渡す\n")
+                      "orina init --log <認証ログ> で渡す"
+                      " (Windows単体なら "
+                      "--windows-event-log)\n")
             return 1
-    key_paths = list(args.authorized_keys)
-    if not key_paths and not args.no_authorized_keys:
-        default_keys = os.path.expanduser(
-            os.path.join("~", ".ssh", "authorized_keys"))
-        if os.path.exists(default_keys):
-            key_paths = [default_keys]
+    # sshd_config の AuthorizedKeysFile が置き場を変えている
+    # 機体では、既定の置き場を登録しても巡回が見る置き場と
+    # ずれる。置き場が分かり鍵ファイルが無い場合は0件として
+    # 登録し、後からの鍵追加を検知できるようにする。外す指定・
+    # 置き場不明の場合は登録自体をしない
+    key_paths = (None if args.no_authorized_keys else
+                 _authorized_key_paths_for_registration(args))
     try:
         fingerprints, skipped_keys = (
             guardian.authorized_key_fingerprints(key_paths)
             if key_paths else ([], 0))
+        key_entries = (
+            guardian.authorized_key_entry_hashes(key_paths)[0]
+            if key_paths is not None else None)
         baseline, summary = guardian.build_baseline(
-            events, authorized_fingerprints=fingerprints)
+            events, authorized_fingerprints=fingerprints,
+            authorized_key_entries=key_entries)
     except (OSError, ValueError) as exc:
         err.write("--authorized-keys の公開鍵ファイルが読めない "
                   f"({type(exc).__name__})。場所と読み取り権限を"
                   "確認するか、--no-authorized-keys で外す\n")
         return 1
+    # systemd user ユニットも永続化の入口として登録する (0件でも
+    # 登録済みとして残し、最初の追加を巡回で検知する)。Windows
+    # 単体と --no-user-units では登録自体をしない
+    if os.name != "nt" and not getattr(args, "no_user_units", False):
+        try:
+            unit_dirs = list(getattr(args, "user_unit_dir", []) or [])
+            user_units = guardian.user_unit_hashes(
+                unit_dirs if unit_dirs else None)
+        except (OSError, ValueError) as exc:
+            err.write("systemd user ユニットが読めない "
+                      f"({type(exc).__name__})。~/.config/systemd/user "
+                      "の形を確認するか、--no-user-units で外す\n")
+            return 1
+        baseline["known_user_units"] = user_units
+        summary["user_units"] = len(user_units)
+    # crontab も永続化の入口として登録する (0件でも登録済み
+    # として残し、最初の追加を巡回で検知する)。Windows 単体と
+    # --no-crontab では登録自体をしない
+    if os.name != "nt" and not getattr(args, "no_crontab", False):
+        try:
+            crontab = guardian.crontab_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("crontab が読めない "
+                      f"({type(exc).__name__})。crontab -l の形を"
+                      "確認するか、--no-crontab で外す\n")
+            return 1
+        baseline["known_crontab"] = crontab
+        summary["crontab"] = len(crontab)
+    # シェル起動ファイルも永続化の入口として登録する (0件でも
+    # 登録済みとして残し、最初の追加を巡回で検知する)。
+    # Windows 単体と --no-shell-rc では登録自体をしない
+    if os.name != "nt" and not getattr(args, "no_shell_rc", False):
+        try:
+            shell_rc = guardian.shell_rc_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("シェル起動ファイルが読めない "
+                      f"({type(exc).__name__})。~/.bashrc 等の形を"
+                      "確認するか、--no-shell-rc で外す\n")
+            return 1
+        baseline["known_shell_rc"] = shell_rc
+        summary["shell_rc"] = len(shell_rc)
+    # XDG autostart も永続化の入口として登録する (0件でも
+    # 登録済みとして残し、最初の追加を巡回で検知する)。
+    # Windows 単体と --no-autostart では登録自体をしない
+    if os.name != "nt" and not getattr(args, "no_autostart", False):
+        try:
+            autostart = guardian.autostart_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("XDG autostart が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/autostart の形を確認するか、"
+                      "--no-autostart で外す\n")
+            return 1
+        baseline["known_autostart"] = autostart
+        summary["autostart"] = len(autostart)
+    # git 設定の実行系キーも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-git-config では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(args, "no_git_config", False):
+        try:
+            git_config = guardian.git_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("git 設定が読めない "
+                      f"({type(exc).__name__})。~/.gitconfig と "
+                      "~/.config/git/config の形を確認するか、"
+                      "--no-git-config で外す\n")
+            return 1
+        baseline["known_git_config"] = git_config
+        summary["git_config"] = len(git_config)
+    # environment.d の危険な環境変数も永続化・注入の入口
+    # として登録する (0件でも登録済みとして残し、最初の
+    # 追加を巡回で検知する)。Windows 単体と
+    # --no-environment-d では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_environment_d", False):
+        try:
+            environment_d = guardian.environment_d_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("environment.d が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/environment.d と "
+                      "~/.pam_environment の形を確認するか、"
+                      "--no-environment-d で外す\n")
+            return 1
+        baseline["known_environment_d"] = environment_d
+        summary["environment_d"] = len(environment_d)
+    # SSH クライアント設定の実行系指令も永続化の入口として
+    # 登録する (0件でも登録済みとして残し、最初の追加を
+    # 巡回で検知する)。Windows 単体でも同じ置き場のため
+    # 対象にし、--no-ssh-config では登録自体をしない
+    if not getattr(args, "no_ssh_config", False):
+        try:
+            ssh_config = guardian.ssh_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("SSH クライアント設定が読めない "
+                      f"({type(exc).__name__})。~/.ssh/config と "
+                      "~/.ssh/rc の形を確認するか、"
+                      "--no-ssh-config で外す\n")
+            return 1
+        baseline["known_ssh_config"] = ssh_config
+        summary["ssh_config"] = len(ssh_config)
+    # D-Bus ユーザーサービスも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-dbus-services では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_dbus_services", False):
+        try:
+            dbus_services = guardian.dbus_service_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("D-Bus ユーザーサービスが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.local/share/dbus-1/services の形を"
+                      "確認するか、--no-dbus-services で外す\n")
+            return 1
+        baseline["known_dbus_services"] = dbus_services
+        summary["dbus_services"] = len(dbus_services)
+    # デスクトップ項目も永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-desktop-entries では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_desktop_entries", False):
+        try:
+            desktop_entries = guardian.desktop_entry_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("デスクトップ項目が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.local/share/applications と "
+                      "~/.config/mimeapps.list の形を確認するか、"
+                      "--no-desktop-entries で外す\n")
+            return 1
+        baseline["known_desktop_entries"] = desktop_entries
+        summary["desktop_entries"] = len(desktop_entries)
+    # Python 起動時実行も永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-python-startup では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_python_startup", False):
+        try:
+            python_startup = guardian.python_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Python 起動時実行の置き場が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.local/lib/python*/site-packages の"
+                      "形を確認するか、--no-python-startup で"
+                      "外す\n")
+            return 1
+        baseline["known_python_startup"] = python_startup
+        summary["python_startup"] = len(python_startup)
+    # Native Messaging ホスト定義も永続化の入口として登録
+    # する (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-native-messaging では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_native_messaging", False):
+        try:
+            native_messaging = \
+                guardian.native_messaging_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Native Messaging ホスト定義が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/google-chrome/"
+                      "NativeMessagingHosts と "
+                      "~/.mozilla/native-messaging-hosts 等の"
+                      "形を確認するか、--no-native-messaging "
+                      "で外す\n")
+            return 1
+        baseline["known_native_messaging"] = native_messaging
+        summary["native_messaging"] = len(native_messaging)
+    # fish 起動ファイルも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-fish-startup では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_fish_startup", False):
+        try:
+            fish_startup = guardian.fish_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("fish 起動ファイルが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/fish の形を確認するか、"
+                      "--no-fish-startup で外す\n")
+            return 1
+        baseline["known_fish_startup"] = fish_startup
+        summary["fish_startup"] = len(fish_startup)
+    # Gradle 初期化スクリプトも永続化の入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、--no-gradle-init で外す
+    if not getattr(args, "no_gradle_init", False):
+        try:
+            gradle_init = guardian.gradle_init_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Gradle 初期化スクリプトが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.gradle の形を確認するか、"
+                      "--no-gradle-init で外す\n")
+            return 1
+        baseline["known_gradle_init"] = gradle_init
+        summary["gradle_init"] = len(gradle_init)
+    # エディタ起動ファイルも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-editor-startup では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_editor_startup", False):
+        try:
+            editor_startup = guardian.editor_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("エディタ起動ファイルが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.vimrc・~/.config/nvim 等の形を"
+                      "確認するか、--no-editor-startup で"
+                      "外す\n")
+            return 1
+        baseline["known_editor_startup"] = editor_startup
+        summary["editor_startup"] = len(editor_startup)
+    # tmux/screen 起動ファイルも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-terminal-startup では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_terminal_startup", False):
+        try:
+            terminal_startup = guardian.terminal_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("tmux/screen 起動ファイルが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.tmux.conf・~/.screenrc 等の形を"
+                      "確認するか、--no-terminal-startup で"
+                      "外す\n")
+            return 1
+        baseline["known_terminal_startup"] = terminal_startup
+        summary["terminal_startup"] = len(terminal_startup)
+    # クラウドCLI資格情報の実行系設定も永続化の入口として
+    # 登録する (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため常時登録し、--no-credential-exec で外す
+    if not getattr(args, "no_credential_exec", False):
+        try:
+            credential_exec = guardian.credential_exec_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("クラウドCLI資格情報の実行系設定が"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.aws/config・~/.kube/config 等の形を"
+                      "確認するか、--no-credential-exec で"
+                      "外す\n")
+            return 1
+        baseline["known_credential_exec"] = credential_exec
+        summary["credential_exec"] = len(credential_exec)
+    # ログイン時起動スクリプトも永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-session-startup では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_session_startup", False):
+        try:
+            session_startup = guardian.session_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ログイン時起動スクリプトが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.xprofile・~/.config/plasma-workspace "
+                      "等の形を確認するか、"
+                      "--no-session-startup で外す\n")
+            return 1
+        baseline["known_session_startup"] = session_startup
+        summary["session_startup"] = len(session_startup)
+    # systemd user generator も永続化の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体と --no-systemd-generators
+    # では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_systemd_generators", False):
+        try:
+            systemd_generators = \
+                guardian.systemd_generators_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("systemd user generator が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/systemd/user-generators 等の"
+                      "形を確認するか、"
+                      "--no-systemd-generators で外す\n")
+            return 1
+        baseline["known_systemd_generators"] = \
+            systemd_generators
+        summary["systemd_generators"] = len(systemd_generators)
+    # パッケージ取得先設定も供給網の入口として登録する
+    # (0件でも登録済みとして残し、最初の追加を巡回で
+    # 検知する)。Windows 単体でも同じ置き場のため常時登録し、
+    # --no-package-config では登録自体をしない
+    if not getattr(args, "no_package_config", False):
+        try:
+            package_config = guardian.package_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("パッケージ取得先設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.npmrc・~/.config/pip/pip.conf 等の"
+                      "形を確認するか、"
+                      "--no-package-config で外す\n")
+            return 1
+        baseline["known_package_config"] = package_config
+        summary["package_config"] = len(package_config)
+    # PowerShell・Nushell 等の起動ファイルも永続化の入口として
+    # 登録する (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため常時登録し、--no-alt-shell-startup では
+    # 登録自体をしない
+    if not getattr(args, "no_alt_shell_startup", False):
+        try:
+            alt_shell_startup = \
+                guardian.alt_shell_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("PowerShell・Nushell 等の起動ファイルが"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "プロファイル等の形を確認するか、"
+                      "--no-alt-shell-startup で外す\n")
+            return 1
+        baseline["known_alt_shell_startup"] = alt_shell_startup
+        summary["alt_shell_startup"] = len(alt_shell_startup)
+    # Windows 自動起動項目も永続化の入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、--no-windows-autostart では
+    # 登録自体をしない
+    if not getattr(args, "no_windows_autostart", False):
+        try:
+            windows_autostart = \
+                guardian.windows_autostart_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Windows 自動起動項目が読めない "
+                      f"({type(exc).__name__})。"
+                      "Run/RunOnce キーとスタートアップ"
+                      "フォルダの形を確認するか、"
+                      "--no-windows-autostart で外す\n")
+            return 1
+        baseline["known_windows_autostart"] = \
+            windows_autostart
+        summary["windows_autostart"] = len(windows_autostart)
+    # Windows タスク定義も永続化の入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、--no-windows-tasks では
+    # 登録自体をしない
+    if not getattr(args, "no_windows_tasks", False):
+        try:
+            windows_tasks = \
+                guardian.windows_tasks_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Windows タスク定義が読めない "
+                      f"({type(exc).__name__})。"
+                      "System32\\Tasks の形を確認するか、"
+                      "--no-windows-tasks で外す\n")
+            return 1
+        baseline["known_windows_tasks"] = \
+            windows_tasks
+        summary["windows_tasks"] = len(windows_tasks)
+    # Windows サービス登録も永続化の入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、--no-windows-services では
+    # 登録自体をしない
+    if not getattr(args, "no_windows_services", False):
+        try:
+            windows_services = \
+                guardian.windows_services_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Windows サービス登録が読めない "
+                      f"({type(exc).__name__})。"
+                      "サービス登録の形を確認するか、"
+                      "--no-windows-services で外す\n")
+            return 1
+        baseline["known_windows_services"] = \
+            windows_services
+        summary["windows_services"] = len(windows_services)
+    # Windows レジストリ永続化項目も入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、
+    # --no-windows-registry-persistence では登録自体をしない
+    if not getattr(args, "no_windows_registry_persistence",
+                   False):
+        try:
+            windows_registry_persistence = \
+                guardian.windows_registry_persistence_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Windows レジストリ永続化項目が読めない "
+                      f"({type(exc).__name__})。"
+                      "Winlogon・IFEO・AppInit_DLLs 等の形を"
+                      "確認するか、"
+                      "--no-windows-registry-persistence で"
+                      "外す\n")
+            return 1
+        baseline["known_windows_registry_persistence"] = \
+            windows_registry_persistence
+        summary["windows_registry_persistence"] = \
+            len(windows_registry_persistence)
+    # Windows WMI イベント購読も入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも同じ
+    # 置き場のため常時登録し、
+    # --no-windows-wmi-persistence では登録自体をしない
+    if not getattr(args, "no_windows_wmi_persistence",
+                   False):
+        try:
+            windows_wmi_persistence = \
+                guardian.windows_wmi_persistence_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Windows WMI イベント購読が読めない "
+                      f"({type(exc).__name__})。"
+                      "root\\subscription の形を確認するか、"
+                      "--no-windows-wmi-persistence で"
+                      "外す\n")
+            return 1
+        baseline["known_windows_wmi_persistence"] = \
+            windows_wmi_persistence
+        summary["windows_wmi_persistence"] = \
+            len(windows_wmi_persistence)
+    # ld.so.preload・ld.so.conf 検索パスも入口として登録する
+    # (0件でも登録済みとして残す)。Linux 向けのため Windows
+    # 単体では登録せず、--no-ld-preload では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_ld_preload", False):
+        try:
+            ld_preload = guardian.ld_preload_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ld.so.preload・検索パスが読めない "
+                      f"({type(exc).__name__})。"
+                      "ld.so.preload・ld.so.conf の形を"
+                      "確認するか、--no-ld-preload で外す\n")
+            return 1
+        baseline["known_ld_preload"] = ld_preload
+        summary["ld_preload"] = len(ld_preload)
+    # システム cron も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-system-cron では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_system_cron", False):
+        try:
+            system_cron = guardian.system_cron_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("システム cron が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/crontab・cron.d・定期"
+                      "ディレクトリの形を確認するか、"
+                      "--no-system-cron で外す\n")
+            return 1
+        baseline["known_system_cron"] = system_cron
+        summary["system_cron"] = len(system_cron)
+    # システム systemd ユニットも入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-system-units では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_system_units", False):
+        try:
+            system_units = guardian.system_unit_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("システム systemd ユニットが読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/systemd/system 等の形を確認するか、"
+                      "--no-system-units で外す\n")
+            return 1
+        baseline["known_system_units"] = system_units
+        summary["system_units"] = len(system_units)
+    # PAM 設定も入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-pam-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_pam_config", False):
+        try:
+            pam_config = guardian.pam_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("PAM 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/pam.d・/etc/security の形を"
+                      "確認するか、--no-pam-config で外す\n")
+            return 1
+        baseline["known_pam_config"] = pam_config
+        summary["pam_config"] = len(pam_config)
+    # sudoers も入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-sudoers-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_sudoers_config", False):
+        try:
+            sudoers_config = guardian.sudoers_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("sudoers が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/sudoers・/etc/sudoers.d の形を"
+                      "確認するか、--no-sudoers-config で"
+                      "外す\n")
+            return 1
+        baseline["known_sudoers_config"] = sudoers_config
+        summary["sudoers_config"] = len(sudoers_config)
+    # 特権アカウントも入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-privileged-accounts では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_privileged_accounts", False):
+        try:
+            privileged_accounts = \
+                guardian.privileged_account_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("特権アカウントが読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/passwd・/etc/group の形を"
+                      "確認するか、"
+                      "--no-privileged-accounts で外す\n")
+            return 1
+        baseline["known_privileged_accounts"] = \
+            privileged_accounts
+        summary["privileged_accounts"] = \
+            len(privileged_accounts)
+    # udev ルールも入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-udev-rules では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_udev_rules", False):
+        try:
+            udev_rules = guardian.udev_rule_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("udev ルールが読めない "
+                      f"({type(exc).__name__})。"
+                      "udev/rules.d の形を確認するか、"
+                      "--no-udev-rules で外す\n")
+            return 1
+        baseline["known_udev_rules"] = udev_rules
+        summary["udev_rules"] = len(udev_rules)
+    # カーネルモジュール設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-kernel-module-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_kernel_module_config", False):
+        try:
+            kernel_module_config = \
+                guardian.kernel_module_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("カーネルモジュール設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "modprobe.d・modules-load.d の形を"
+                      "確認するか、"
+                      "--no-kernel-module-config で外す\n")
+            return 1
+        baseline["known_kernel_module_config"] = \
+            kernel_module_config
+        summary["kernel_module_config"] = \
+            len(kernel_module_config)
+    # apt 設定も入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-apt-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_apt_config", False):
+        try:
+            apt_config = guardian.apt_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("apt 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "apt.conf・apt.conf.d の形を"
+                      "確認するか、--no-apt-config で外す\n")
+            return 1
+        baseline["known_apt_config"] = apt_config
+        summary["apt_config"] = len(apt_config)
+    # システム共通シェル起動ファイルも入口として登録する
+    # (0件でも登録済みとして残す)。Linux 向けのため Windows
+    # 単体では登録せず、--no-system-shell-startup では登録
+    # 自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_system_shell_startup", False):
+        try:
+            system_shell_startup = \
+                guardian.system_shell_startup_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("システム共通シェル起動ファイルが"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/profile・profile.d 等の形を"
+                      "確認するか、"
+                      "--no-system-shell-startup で外す\n")
+            return 1
+        baseline["known_system_shell_startup"] = \
+            system_shell_startup
+        summary["system_shell_startup"] = \
+            len(system_shell_startup)
+    # ローカルCA信頼アンカーも入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-ca-trust では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_ca_trust", False):
+        try:
+            ca_trust = guardian.ca_trust_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ローカルCA信頼アンカーが読めない "
+                      f"({type(exc).__name__})。"
+                      "ca-certificates 等の置き場の形を"
+                      "確認するか、--no-ca-trust で外す\n")
+            return 1
+        baseline["known_ca_trust"] = ca_trust
+        summary["ca_trust"] = len(ca_trust)
+    # 名前解決設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-name-resolution では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_name_resolution", False):
+        try:
+            name_resolution = \
+                guardian.name_resolution_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("名前解決設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/hosts・resolv.conf 等の形を"
+                      "確認するか、"
+                      "--no-name-resolution で外す\n")
+            return 1
+        baseline["known_name_resolution"] = name_resolution
+        summary["name_resolution"] = len(name_resolution)
+    # システムパッケージ取得先も入口として登録する (0件
+    # でも登録済みとして残す)。Linux 向けのため Windows
+    # 単体では登録せず、--no-system-package-repos では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_system_package_repos", False):
+        try:
+            system_package_repos = \
+                guardian.system_package_repos_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("システムパッケージ取得先が読めない "
+                      f"({type(exc).__name__})。"
+                      "apt sources・.repo 等の形を"
+                      "確認するか、"
+                      "--no-system-package-repos で外す\n")
+            return 1
+        baseline["known_system_package_repos"] = \
+            system_package_repos
+        summary["system_package_repos"] = \
+            len(system_package_repos)
+    # システム systemd generator も入口として登録する
+    # (0件でも登録済みとして残す)。Linux 向けのため
+    # Windows 単体では登録せず、--no-system-generators
+    # では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_system_generators", False):
+        try:
+            system_generators = \
+                guardian.system_generators_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("システム systemd generator が"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/systemd の system-generators "
+                      "等の形を確認するか、"
+                      "--no-system-generators で外す\n")
+            return 1
+        baseline["known_system_generators"] = \
+            system_generators
+        summary["system_generators"] = \
+            len(system_generators)
+    # polkit ルールも入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-polkit-rules では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_polkit_rules", False):
+        try:
+            polkit_rules = guardian.polkit_rules_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("polkit ルールが読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/polkit-1/rules.d 等の形を"
+                      "確認するか、"
+                      "--no-polkit-rules で外す\n")
+            return 1
+        baseline["known_polkit_rules"] = polkit_rules
+        summary["polkit_rules"] = len(polkit_rules)
+    # ネットワーク接続時フックも入口として登録する
+    # (0件でも登録済みとして残す)。Linux 向けのため
+    # Windows 単体では登録せず、--no-network-hooks では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_network_hooks", False):
+        try:
+            network_hooks = guardian.network_hooks_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ネットワーク接続時フックが"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/NetworkManager/dispatcher.d 等の"
+                      "形を確認するか、"
+                      "--no-network-hooks で外す\n")
+            return 1
+        baseline["known_network_hooks"] = network_hooks
+        summary["network_hooks"] = len(network_hooks)
+    # logrotate 設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-logrotate-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_logrotate_config", False):
+        try:
+            logrotate_config = \
+                guardian.logrotate_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("logrotate 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/logrotate.conf・logrotate.d 等の"
+                      "形を確認するか、"
+                      "--no-logrotate-config で外す\n")
+            return 1
+        baseline["known_logrotate_config"] = logrotate_config
+        summary["logrotate_config"] = len(logrotate_config)
+    # sysctl 設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-sysctl-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_sysctl_config", False):
+        try:
+            sysctl_config = guardian.sysctl_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("sysctl 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/sysctl.conf・sysctl.d 等の"
+                      "形を確認するか、"
+                      "--no-sysctl-config で外す\n")
+            return 1
+        baseline["known_sysctl_config"] = sysctl_config
+        summary["sysctl_config"] = len(sysctl_config)
+    # SysV init スクリプトも入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-sysv-init では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_sysv_init", False):
+        try:
+            sysv_init = guardian.sysv_init_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("SysV init スクリプトが読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/init.d・rc*.d・rc.local 等の"
+                      "形を確認するか、"
+                      "--no-sysv-init で外す\n")
+            return 1
+        baseline["known_sysv_init"] = sysv_init
+        summary["sysv_init"] = len(sysv_init)
+    # tmpfiles/sysusers 設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-tmpfiles-sysusers では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_tmpfiles_sysusers", False):
+        try:
+            tmpfiles_sysusers = \
+                guardian.tmpfiles_sysusers_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("tmpfiles/sysusers 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "tmpfiles.d・sysusers.d 等の"
+                      "形を確認するか、"
+                      "--no-tmpfiles-sysusers で外す\n")
+            return 1
+        baseline["known_tmpfiles_sysusers"] = \
+            tmpfiles_sysusers
+        summary["tmpfiles_sysusers"] = \
+            len(tmpfiles_sysusers)
+    # 起動イメージ生成フックも入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-boot-hooks では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_boot_hooks", False):
+        try:
+            boot_hooks = guardian.boot_hooks_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("起動イメージ生成フックが読めない "
+                      f"({type(exc).__name__})。"
+                      "initramfs-tools・dracut・"
+                      "kernel-install 等の形を確認するか、"
+                      "--no-boot-hooks で外す\n")
+            return 1
+        baseline["known_boot_hooks"] = boot_hooks
+        summary["boot_hooks"] = len(boot_hooks)
+    # ブートローダー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-boot-loader では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_boot_loader", False):
+        try:
+            boot_loader = guardian.boot_loader_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ブートローダー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "grub.d・/etc/default/grub・loader "
+                      "エントリ等の形を確認するか、"
+                      "--no-boot-loader で外す\n")
+            return 1
+        baseline["known_boot_loader"] = boot_loader
+        summary["boot_loader"] = len(boot_loader)
+    # MOTD スクリプトも入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-motd-scripts では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_motd_scripts", False):
+        try:
+            motd_scripts = guardian.motd_scripts_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("MOTD スクリプトが読めない "
+                      f"({type(exc).__name__})。"
+                      "/etc/update-motd.d の形を確認するか、"
+                      "--no-motd-scripts で外す\n")
+            return 1
+        baseline["known_motd_scripts"] = motd_scripts
+        summary["motd_scripts"] = len(motd_scripts)
+    # binfmt 設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-binfmt-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_binfmt_config", False):
+        try:
+            binfmt_config = guardian.binfmt_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("binfmt 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "binfmt.d の形を確認するか、"
+                      "--no-binfmt-config で外す\n")
+            return 1
+        baseline["known_binfmt_config"] = binfmt_config
+        summary["binfmt_config"] = len(binfmt_config)
+    # at/incron も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-scheduled-jobs では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_scheduled_jobs", False):
+        try:
+            scheduled_jobs = guardian.scheduled_jobs_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("at/incron が読めない "
+                      f"({type(exc).__name__})。"
+                      "at/incron の置き場の形を確認するか、"
+                      "--no-scheduled-jobs で外す\n")
+            return 1
+        baseline["known_scheduled_jobs"] = scheduled_jobs
+        summary["scheduled_jobs"] = len(scheduled_jobs)
+    # launchd も入口として登録する (0件でも登録済み
+    # として残す)。macOS 向けのため Windows 単体では登録
+    # せず、--no-launchd-jobs では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_launchd_jobs", False):
+        try:
+            launchd_jobs = guardian.launchd_jobs_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("launchd ジョブが読めない "
+                      f"({type(exc).__name__})。"
+                      "LaunchAgents/Daemons の置き場の形を"
+                      "確認するか、--no-launchd-jobs で外す\n")
+            return 1
+        baseline["known_launchd_jobs"] = launchd_jobs
+        summary["launchd_jobs"] = len(launchd_jobs)
+    # 監査設定も入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-audit-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_audit_config", False):
+        try:
+            audit_config = guardian.audit_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("監査設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/audit・etc/audisp の置き場の形を"
+                      "確認するか、--no-audit-config で外す\n")
+            return 1
+        baseline["known_audit_config"] = audit_config
+        summary["audit_config"] = len(audit_config)
+    # ログデーモン設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-syslog-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_syslog_config", False):
+        try:
+            syslog_config = guardian.syslog_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ログデーモン設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/rsyslog.conf・etc/rsyslog.d・"
+                      "etc/syslog-ng の置き場の形を確認するか、"
+                      "--no-syslog-config で外す\n")
+            return 1
+        baseline["known_syslog_config"] = syslog_config
+        summary["syslog_config"] = len(syslog_config)
+    # ファイアウォール設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-firewall-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_firewall_config", False):
+        try:
+            firewall_config = guardian.firewall_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ファイアウォール設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/nftables.conf・etc/ufw・"
+                      "etc/firewalld の置き場の形を確認するか、"
+                      "--no-firewall-config で外す\n")
+            return 1
+        baseline["known_firewall_config"] = firewall_config
+        summary["firewall_config"] = len(firewall_config)
+    # VPN 設定も入口として登録する (0件でも登録済みとして
+    # 残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-vpn-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_vpn_config", False):
+        try:
+            vpn_config = guardian.vpn_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("VPN 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/wireguard・etc/openvpn・"
+                      "etc/ipsec.conf の置き場の形を"
+                      "確認するか、--no-vpn-config で外す\n")
+            return 1
+        baseline["known_vpn_config"] = vpn_config
+        summary["vpn_config"] = len(vpn_config)
+    # fail2ban 設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-fail2ban-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_fail2ban_config", False):
+        try:
+            fail2ban_config = \
+                guardian.fail2ban_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("fail2ban 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/fail2ban の置き場の形を"
+                      "確認するか、"
+                      "--no-fail2ban-config で外す\n")
+            return 1
+        baseline["known_fail2ban_config"] = fail2ban_config
+        summary["fail2ban_config"] = len(fail2ban_config)
+    # cloud-init 設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録
+    # せず、--no-cloud-init-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_cloud_init_config", False):
+        try:
+            cloud_init_config = \
+                guardian.cloud_init_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("cloud-init 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/cloud の置き場の形を"
+                      "確認するか、"
+                      "--no-cloud-init-config で外す\n")
+            return 1
+        baseline["known_cloud_init_config"] = \
+            cloud_init_config
+        summary["cloud_init_config"] = len(cloud_init_config)
+    # コンテナ実行基盤設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-container-runtime-config では
+    # 登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_container_runtime_config", False):
+        try:
+            container_runtime_config = \
+                guardian.container_runtime_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("コンテナ実行基盤設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/docker・etc/containerd・"
+                      "etc/containers の置き場の形を"
+                      "確認するか、"
+                      "--no-container-runtime-config で"
+                      "外す\n")
+            return 1
+        baseline["known_container_runtime_config"] = \
+            container_runtime_config
+        summary["container_runtime_config"] = \
+            len(container_runtime_config)
+    # メール転送・配送設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-mail-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_mail_config", False):
+        try:
+            mail_config = guardian.mail_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("メール転送・配送設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/aliases・etc/postfix・"
+                      "etc/dovecot の置き場の形を"
+                      "確認するか、"
+                      "--no-mail-config で外す\n")
+            return 1
+        baseline["known_mail_config"] = mail_config
+        summary["mail_config"] = len(mail_config)
+    # Webサーバー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-web-server-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_web_server_config", False):
+        try:
+            web_server_config = \
+                guardian.web_server_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Webサーバー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/nginx・etc/apache2・etc/httpd・"
+                      "etc/caddy・etc/lighttpd の置き場の"
+                      "形を確認するか、"
+                      "--no-web-server-config で外す\n")
+            return 1
+        baseline["known_web_server_config"] = \
+            web_server_config
+        summary["web_server_config"] = \
+            len(web_server_config)
+    # DBサーバー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-database-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_database_config", False):
+        try:
+            database_config = \
+                guardian.database_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("DBサーバー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/redis・etc/postgresql・"
+                      "etc/mysql・etc/mongod.conf・"
+                      "etc/elasticsearch の置き場の"
+                      "形を確認するか、"
+                      "--no-database-config で外す\n")
+            return 1
+        baseline["known_database_config"] = \
+            database_config
+        summary["database_config"] = \
+            len(database_config)
+    # ディレクトリ認証設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-directory-service-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_directory_service_config", False):
+        try:
+            directory_service_config = \
+                guardian.directory_service_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ディレクトリ認証設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/sssd・etc/krb5.conf・"
+                      "etc/ldap.conf・etc/nslcd.conf の置き場の"
+                      "形を確認するか、"
+                      "--no-directory-service-config で外す\n")
+            return 1
+        baseline["known_directory_service_config"] = \
+            directory_service_config
+        summary["directory_service_config"] = \
+            len(directory_service_config)
+    # ディスプレイマネージャー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-display-manager-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_display_manager_config", False):
+        try:
+            display_manager_config = \
+                guardian.display_manager_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ディスプレイマネージャー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/gdm3・etc/sddm.conf・"
+                      "etc/lightdm・etc/greetd の置き場の"
+                      "形を確認するか、"
+                      "--no-display-manager-config で外す\n")
+            return 1
+        baseline["known_display_manager_config"] = \
+            display_manager_config
+        summary["display_manager_config"] = \
+            len(display_manager_config)
+    # ファイル共有設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-file-sharing-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_file_sharing_config", False):
+        try:
+            file_sharing_config = \
+                guardian.file_sharing_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ファイル共有設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/exports・etc/samba・"
+                      "etc/vsftpd.conf・etc/proftpd の置き場の"
+                      "形を確認するか、"
+                      "--no-file-sharing-config で外す\n")
+            return 1
+        baseline["known_file_sharing_config"] = \
+            file_sharing_config
+        summary["file_sharing_config"] = \
+            len(file_sharing_config)
+    # プロキシ設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-proxy-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_proxy_config", False):
+        try:
+            proxy_config = \
+                guardian.proxy_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("プロキシ設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/squid・etc/haproxy・"
+                      "etc/privoxy・etc/tinyproxy の置き場の"
+                      "形を確認するか、"
+                      "--no-proxy-config で外す\n")
+            return 1
+        baseline["known_proxy_config"] = \
+            proxy_config
+        summary["proxy_config"] = \
+            len(proxy_config)
+    # DNSサーバー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-dns-server-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_dns_server_config", False):
+        try:
+            dns_server_config = \
+                guardian.dns_server_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("DNSサーバー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/bind・etc/unbound・"
+                      "etc/dnsmasq・etc/powerdns の置き場の"
+                      "形を確認するか、"
+                      "--no-dns-server-config で外す\n")
+            return 1
+        baseline["known_dns_server_config"] = \
+            dns_server_config
+        summary["dns_server_config"] = \
+            len(dns_server_config)
+    # DHCPサーバー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-dhcp-server-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_dhcp_server_config", False):
+        try:
+            dhcp_server_config = \
+                guardian.dhcp_server_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("DHCPサーバー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/dhcp・etc/kea の置き場の"
+                      "形を確認するか、"
+                      "--no-dhcp-server-config で外す\n")
+            return 1
+        baseline["known_dhcp_server_config"] = \
+            dhcp_server_config
+        summary["dhcp_server_config"] = \
+            len(dhcp_server_config)
+    # 時刻同期設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-time-sync-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_time_sync_config", False):
+        try:
+            time_sync_config = \
+                guardian.time_sync_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("時刻同期設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/chrony・etc/ntp.conf・etc/systemd/timesyncd.conf の置き場の"
+                      "形を確認するか、"
+                      "--no-time-sync-config で外す\n")
+            return 1
+        baseline["known_time_sync_config"] = \
+            time_sync_config
+        summary["time_sync_config"] = \
+            len(time_sync_config)
+    # バックアップ設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-backup-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_backup_config", False):
+        try:
+            backup_config = \
+                guardian.backup_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("バックアップ設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/borgmatic・etc/rclone.conf・etc/rsnapshot.conf の置き場の"
+                      "形を確認するか、"
+                      "--no-backup-config で外す\n")
+            return 1
+        baseline["known_backup_config"] = \
+            backup_config
+        summary["backup_config"] = \
+            len(backup_config)
+    # 監視設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-monitoring-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_monitoring_config", False):
+        try:
+            monitoring_config = \
+                guardian.monitoring_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("監視設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/snmp・etc/zabbix・etc/telegraf の置き場の"
+                      "形を確認するか、"
+                      "--no-monitoring-config で外す\n")
+            return 1
+        baseline["known_monitoring_config"] = \
+            monitoring_config
+        summary["monitoring_config"] = \
+            len(monitoring_config)
+    # メッセージ基盤設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-message-broker-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_message_broker_config", False):
+        try:
+            message_broker_config = \
+                guardian.message_broker_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("メッセージ基盤設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/mosquitto・etc/rabbitmq・etc/kafka の置き場の"
+                      "形を確認するか、"
+                      "--no-message-broker-config で外す\n")
+            return 1
+        baseline["known_message_broker_config"] = \
+            message_broker_config
+        summary["message_broker_config"] = \
+            len(message_broker_config)
+    # CIランナー設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-ci-runner-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_ci_runner_config", False):
+        try:
+            ci_runner_config = \
+                guardian.ci_runner_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("CIランナー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/gitlab-runner・etc/buildkite-agent・etc/circleci-runner の置き場の"
+                      "形を確認するか、"
+                      "--no-ci-runner-config で外す\n")
+            return 1
+        baseline["known_ci_runner_config"] = \
+            ci_runner_config
+        summary["ci_runner_config"] = \
+            len(ci_runner_config)
+    # 強制アクセス制御設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体
+    # では登録せず、--no-mac-policy-config では登録自体を
+    # しない
+    if os.name != "nt" and not getattr(
+            args, "no_mac_policy_config", False):
+        try:
+            mac_policy_config = \
+                guardian.mac_policy_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("強制アクセス制御設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/apparmor.d・etc/selinux の置き場の"
+                      "形を確認するか、"
+                      "--no-mac-policy-config で外す\n")
+            return 1
+        baseline["known_mac_policy_config"] = \
+            mac_policy_config
+        summary["mac_policy_config"] = \
+            len(mac_policy_config)
+    # パッケージ署名鍵も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では登録せず、
+    # --no-package-signing-keys では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_package_signing_keys", False):
+        try:
+            package_signing_keys = \
+                guardian.package_signing_key_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("パッケージ署名鍵が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/apt/trusted.gpg.d・"
+                      "etc/apt/keyrings・etc/pki/rpm-gpg の"
+                      "置き場の形を確認するか、"
+                      "--no-package-signing-keys で外す\n")
+            return 1
+        baseline["known_package_signing_keys"] = \
+            package_signing_keys
+        summary["package_signing_keys"] = \
+            len(package_signing_keys)
+    # アカウント作成時の既定値も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-account-defaults では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_account_defaults", False):
+        try:
+            account_defaults = \
+                guardian.account_defaults_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("アカウント作成時の既定値が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/login.defs・etc/skel の"
+                      "置き場の形を確認するか、"
+                      "--no-account-defaults で外す\n")
+            return 1
+        baseline["known_account_defaults"] = \
+            account_defaults
+        summary["account_defaults"] = \
+            len(account_defaults)
+    # 起動時マウント設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-mount-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_mount_config", False):
+        try:
+            mount_config = \
+                guardian.mount_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("起動時マウント設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/fstab・etc/crypttab の"
+                      "置き場の形を確認するか、"
+                      "--no-mount-config で外す\n")
+            return 1
+        baseline["known_mount_config"] = \
+            mount_config
+        summary["mount_config"] = \
+            len(mount_config)
+    # OpenSSL設定も入口として登録する (0件でも登録済み
+    # として残す)。Linux 向けのため Windows 単体では
+    # 登録せず、--no-openssl-config では登録自体をしない
+    if os.name != "nt" and not getattr(
+            args, "no_openssl_config", False):
+        try:
+            openssl_config = \
+                guardian.openssl_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("OpenSSL設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "etc/ssl/openssl.cnf 等の"
+                      "置き場の形を確認するか、"
+                      "--no-openssl-config で外す\n")
+            return 1
+        baseline["known_openssl_config"] = \
+            openssl_config
+        summary["openssl_config"] = \
+            len(openssl_config)
+    # GnuPG設定も入口として登録する (0件でも登録済み
+    # として残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-gnupg-config では登録自体をしない
+    if not getattr(args, "no_gnupg_config", False):
+        try:
+            gnupg_config = \
+                guardian.gnupg_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("GnuPG設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.gnupg・etc/gnupg の"
+                      "置き場の形を確認するか、"
+                      "--no-gnupg-config で外す\n")
+            return 1
+        baseline["known_gnupg_config"] = \
+            gnupg_config
+        summary["gnupg_config"] = \
+            len(gnupg_config)
+    # SSHホスト信頼も入口として登録する (0件でも登録済み
+    # として残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-ssh-host-trust では登録自体をしない
+    if not getattr(args, "no_ssh_host_trust", False):
+        try:
+            ssh_host_trust = \
+                guardian.ssh_host_trust_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("SSHホスト信頼が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.ssh/known_hosts・"
+                      "etc/ssh/ssh_known_hosts の"
+                      "置き場の形を確認するか、"
+                      "--no-ssh-host-trust で外す\n")
+            return 1
+        baseline["known_ssh_host_trust"] = \
+            ssh_host_trust
+        summary["ssh_host_trust"] = \
+            len(ssh_host_trust)
+    # HTTPクライアント設定も入口として登録する (0件でも登録
+    # 済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-http-client-config では登録自体をしない
+    if not getattr(args, "no_http_client_config", False):
+        try:
+            http_client_config = \
+                guardian.http_client_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("HTTPクライアント設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.curlrc・~/.wgetrc・etc/wgetrc の"
+                      "置き場の形を確認するか、"
+                      "--no-http-client-config で外す\n")
+            return 1
+        baseline["known_http_client_config"] = \
+            http_client_config
+        summary["http_client_config"] = \
+            len(http_client_config)
+    # ブラウザ拡張機能も入口として登録する (0件でも登録
+    # 済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-browser-extensions では登録自体をしない
+    if not getattr(args, "no_browser_extensions", False):
+        try:
+            browser_extensions = \
+                guardian.browser_extensions_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("ブラウザ拡張機能が読めない "
+                      f"({type(exc).__name__})。"
+                      "ブラウザのプロファイル配下の拡張機能の"
+                      "置き場の形を確認するか、"
+                      "--no-browser-extensions で外す\n")
+            return 1
+        baseline["known_browser_extensions"] = \
+            browser_extensions
+        summary["browser_extensions"] = \
+            len(browser_extensions)
+    # IDE拡張機能も入口として登録する (0件でも登録
+    # 済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-ide-extensions では登録自体をしない
+    if not getattr(args, "no_ide_extensions", False):
+        try:
+            ide_extensions = \
+                guardian.ide_extensions_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("IDE拡張機能が読めない "
+                      f"({type(exc).__name__})。"
+                      "IDEの拡張機能の置き場の形を"
+                      "確認するか、"
+                      "--no-ide-extensions で外す\n")
+            return 1
+        baseline["known_ide_extensions"] = \
+            ide_extensions
+        summary["ide_extensions"] = \
+            len(ide_extensions)
+    # MCPサーバー設定も入口として登録する (0件でも登録
+    # 済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-mcp-servers では登録自体をしない
+    if not getattr(args, "no_mcp_servers", False):
+        try:
+            mcp_servers = \
+                guardian.mcp_servers_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("MCPサーバー設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "AIツールの設定ファイルの形を"
+                      "確認するか、"
+                      "--no-mcp-servers で外す\n")
+            return 1
+        baseline["known_mcp_servers"] = \
+            mcp_servers
+        summary["mcp_servers"] = \
+            len(mcp_servers)
+    # AIエージェントhooks設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-agent-hooks では登録自体をしない
+    if not getattr(args, "no_agent_hooks", False):
+        try:
+            agent_hooks = \
+                guardian.agent_hooks_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("AIエージェントhooks設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "AIツールの設定ファイルの形を"
+                      "確認するか、"
+                      "--no-agent-hooks で外す\n")
+            return 1
+        baseline["known_agent_hooks"] = \
+            agent_hooks
+        summary["agent_hooks"] = \
+            len(agent_hooks)
+    # AIエージェント権限設定も入口として登録する (0件でも
+    # 登録済みとして残す)。Windows 単体でも同じ置き場のため
+    # 登録し、--no-agent-permissions では登録自体をしない
+    if not getattr(args, "no_agent_permissions", False):
+        try:
+            agent_permissions = \
+                guardian.agent_permissions_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("AIエージェント権限設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "AIツールの設定ファイルの形を"
+                      "確認するか、"
+                      "--no-agent-permissions で外す\n")
+            return 1
+        baseline["known_agent_permissions"] = \
+            agent_permissions
+        summary["agent_permissions"] = \
+            len(agent_permissions)
+    # AIエージェント指示・スキルも入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため登録し、--no-agent-instructions
+    # では登録自体をしない
+    if not getattr(args, "no_agent_instructions", False):
+        try:
+            agent_instructions = \
+                guardian.agent_instructions_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("AIエージェント指示・スキルが"
+                      "読めない "
+                      f"({type(exc).__name__})。"
+                      "AIツールの指示・スキル置き場を"
+                      "確認するか、"
+                      "--no-agent-instructions で外す\n")
+            return 1
+        baseline["known_agent_instructions"] = \
+            agent_instructions
+        summary["agent_instructions"] = \
+            len(agent_instructions)
+    # 開発ツール自動実行設定も入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため登録し、--no-dev-autoexec
+    # では登録自体をしない
+    if not getattr(args, "no_dev_autoexec", False):
+        try:
+            dev_autoexec = \
+                guardian.dev_autoexec_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("開発ツール自動実行設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "direnv・mise・ユーザータスク・git "
+                      "テンプレート hooks の置き場を"
+                      "確認するか、"
+                      "--no-dev-autoexec で外す\n")
+            return 1
+        baseline["known_dev_autoexec"] = \
+            dev_autoexec
+        summary["dev_autoexec"] = \
+            len(dev_autoexec)
+    # kubeconfig 接続先も入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため登録し、--no-kubeconfig-trust
+    # では登録自体をしない
+    if not getattr(args, "no_kubeconfig_trust", False):
+        try:
+            kubeconfig_trust = \
+                guardian.kubeconfig_trust_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("kubeconfig の接続先が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.kube/config の置き場を"
+                      "確認するか、"
+                      "--no-kubeconfig-trust で外す\n")
+            return 1
+        baseline["known_kubeconfig_trust"] = \
+            kubeconfig_trust
+        summary["kubeconfig_trust"] = \
+            len(kubeconfig_trust)
+    # Helm リポジトリも入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため登録し、--no-helm-repos
+    # では登録自体をしない
+    if not getattr(args, "no_helm_repos", False):
+        try:
+            helm_repos = \
+                guardian.helm_repos_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Helm リポジトリが読めない "
+                      f"({type(exc).__name__})。"
+                      "repositories.yaml の置き場を"
+                      "確認するか、"
+                      "--no-helm-repos で外す\n")
+            return 1
+        baseline["known_helm_repos"] = \
+            helm_repos
+        summary["helm_repos"] = \
+            len(helm_repos)
+    # Terraform CLI 設定も入口として登録する
+    # (0件でも登録済みとして残す)。Windows 単体でも
+    # 同じ置き場のため登録し、--no-terraform-config
+    # では登録自体をしない
+    if not getattr(args, "no_terraform_config", False):
+        try:
+            terraform_config = \
+                guardian.terraform_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Terraform CLI 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.terraformrc の置き場を"
+                      "確認するか、"
+                      "--no-terraform-config で外す\n")
+            return 1
+        baseline["known_terraform_config"] = \
+            terraform_config
+        summary["terraform_config"] = \
+            len(terraform_config)
+    # Ansible 設定も入口として登録する
+    # (0件でも登録済みとして残す)。--no-ansible-config
+    # では登録自体をしない
+    if not getattr(args, "no_ansible_config", False):
+        try:
+            ansible_config = \
+                guardian.ansible_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Ansible 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.ansible.cfg の置き場を"
+                      "確認するか、"
+                      "--no-ansible-config で外す\n")
+            return 1
+        baseline["known_ansible_config"] = \
+            ansible_config
+        summary["ansible_config"] = \
+            len(ansible_config)
+    # Vagrant 設定も入口として登録する
+    # (0件でも登録済みとして残す)。--no-vagrant-config
+    # では登録自体をしない
+    if not getattr(args, "no_vagrant_config", False):
+        try:
+            vagrant_config = \
+                guardian.vagrant_config_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Vagrant 設定が読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.vagrant.d の置き場を"
+                      "確認するか、"
+                      "--no-vagrant-config で外す\n")
+            return 1
+        baseline["known_vagrant_config"] = \
+            vagrant_config
+        summary["vagrant_config"] = \
+            len(vagrant_config)
+    # Packer プラグインも入口として登録する
+    # (0件でも登録済みとして残す)。--no-packer-plugins
+    # では登録自体をしない
+    if not getattr(args, "no_packer_plugins", False):
+        try:
+            packer_plugins = \
+                guardian.packer_plugins_hashes()
+        except (OSError, ValueError) as exc:
+            err.write("Packer プラグインが読めない "
+                      f"({type(exc).__name__})。"
+                      "~/.config/packer/plugins 等の"
+                      "置き場を確認するか、"
+                      "--no-packer-plugins で外す\n")
+            return 1
+        baseline["known_packer_plugins"] = \
+            packer_plugins
+        summary["packer_plugins"] = \
+            len(packer_plugins)
     if not baseline["known_sources"] and not baseline[
             "known_fingerprints"]:
         err.write(_init_no_material_guidance(
             args, summary, skipped_keys))
         return 1
     if not config_exists:
-        os.makedirs(os.path.dirname(os.path.abspath(config_path)),
-                    exist_ok=True)
         try:
-            fd = os.open(config_path,
-                         os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            _write_config_template(config_path)
         except FileExistsError:
             err.write("設定ファイルが既にある。上書きしない\n")
             return 2
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(CONFIG_TEMPLATE, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        except OSError:
+            err.write("設定ファイルを固定できない\n")
+            return 1
     try:
         guardian.write_baseline(baseline_path, baseline)
     except FileExistsError:
@@ -914,7 +3107,189 @@ def _init(args, out, err) -> int:
         f"(ログ成功 {summary['log_fingerprints']} 件・"
         f"authorized_keys {summary['authorized_fingerprints']} 件) / "
         f"走査した認証イベント {summary['events']} 件"
-        f"(成功 {summary['successes']} 件)\n")
+        f"(成功 {summary['successes']} 件) / "
+        f"登録済み user ユニット {summary.get('user_units', 0)} 件 / "
+        f"登録済み crontab 行 {summary.get('crontab', 0)} 件 / "
+        f"登録済みシェル起動行 {summary.get('shell_rc', 0)} 件 / "
+        f"登録済み autostart 項目 {summary.get('autostart', 0)} 件 / "
+        f"登録済み git 実行系キー {summary.get('git_config', 0)} 件 / "
+        f"登録済み environment.d 危険変数 "
+        f"{summary.get('environment_d', 0)} 件 / "
+        f"登録済み SSH 設定実行系指令 "
+        f"{summary.get('ssh_config', 0)} 件 / "
+        f"登録済み D-Bus サービス実行系行 "
+        f"{summary.get('dbus_services', 0)} 件 / "
+        f"登録済みデスクトップ項目実行系行 "
+        f"{summary.get('desktop_entries', 0)} 件 / "
+        f"登録済み Python 起動時実行 "
+        f"{summary.get('python_startup', 0)} 件 / "
+        f"登録済み Native Messaging ホスト定義 "
+        f"{summary.get('native_messaging', 0)} 件 / "
+        f"登録済み fish 起動行 "
+        f"{summary.get('fish_startup', 0)} 件 / "
+        f"登録済み Gradle 初期化行 "
+        f"{summary.get('gradle_init', 0)} 件 / "
+        f"登録済みエディタ起動行 "
+        f"{summary.get('editor_startup', 0)} 件 / "
+        f"登録済み tmux/screen 起動行 "
+        f"{summary.get('terminal_startup', 0)} 件 / "
+        f"登録済み資格情報の実行系設定 "
+        f"{summary.get('credential_exec', 0)} 件 / "
+        f"登録済みログイン時起動行 "
+        f"{summary.get('session_startup', 0)} 件 / "
+        f"登録済み systemd user generator "
+        f"{summary.get('systemd_generators', 0)} 件 / "
+        f"登録済みパッケージ取得先設定 "
+        f"{summary.get('package_config', 0)} 件 / "
+        f"登録済み PowerShell・Nushell 等の起動行 "
+        f"{summary.get('alt_shell_startup', 0)} 件 / "
+        f"登録済み Windows 自動起動項目 "
+        f"{summary.get('windows_autostart', 0)} 件 / "
+        f"登録済み Windows タスク定義 "
+        f"{summary.get('windows_tasks', 0)} 件 / "
+        f"登録済み Windows サービス登録 "
+        f"{summary.get('windows_services', 0)} 件 / "
+        f"登録済み Windows レジストリ永続化項目 "
+        f"{summary.get('windows_registry_persistence', 0)} "
+        f"件 / "
+        f"登録済み Windows WMI イベント購読 "
+        f"{summary.get('windows_wmi_persistence', 0)} 件 / "
+        f"登録済み ld.so.preload・検索パス "
+        f"{summary.get('ld_preload', 0)} 件 / "
+        f"登録済みシステム cron 項目 "
+        f"{summary.get('system_cron', 0)} 件 / "
+        f"登録済みシステム systemd ユニット "
+        f"{summary.get('system_units', 0)} 件 / "
+        f"登録済み PAM 設定項目 "
+        f"{summary.get('pam_config', 0)} 件 / "
+        f"登録済み sudoers 設定項目 "
+        f"{summary.get('sudoers_config', 0)} 件 / "
+        f"登録済み特権アカウント項目 "
+        f"{summary.get('privileged_accounts', 0)} 件 / "
+        f"登録済み udev ルール項目 "
+        f"{summary.get('udev_rules', 0)} 件 / "
+        f"登録済みカーネルモジュール設定項目 "
+        f"{summary.get('kernel_module_config', 0)} 件 / "
+        f"登録済み apt 設定項目 "
+        f"{summary.get('apt_config', 0)} 件 / "
+        f"登録済みシステム共通シェル起動項目 "
+        f"{summary.get('system_shell_startup', 0)} 件 / "
+        f"登録済みCA信頼アンカー項目 "
+        f"{summary.get('ca_trust', 0)} 件 / "
+        f"登録済み名前解決設定項目 "
+        f"{summary.get('name_resolution', 0)} 件 / "
+        f"登録済みシステムパッケージ取得先項目 "
+        f"{summary.get('system_package_repos', 0)} 件 / "
+        f"登録済みシステム systemd generator "
+        f"{summary.get('system_generators', 0)} 件 / "
+        f"登録済み polkit ルール "
+        f"{summary.get('polkit_rules', 0)} 件 / "
+        f"登録済みネットワークフック "
+        f"{summary.get('network_hooks', 0)} 件 / "
+        f"登録済み logrotate 設定 "
+        f"{summary.get('logrotate_config', 0)} 件 / "
+        f"登録済み sysctl 設定 "
+        f"{summary.get('sysctl_config', 0)} 件 / "
+        f"登録済み SysV init "
+        f"{summary.get('sysv_init', 0)} 件 / "
+        f"登録済み tmpfiles/sysusers 設定 "
+        f"{summary.get('tmpfiles_sysusers', 0)} 件 / "
+        f"登録済み起動イメージ生成フック "
+        f"{summary.get('boot_hooks', 0)} 件 / "
+        f"登録済みブートローダー設定 "
+        f"{summary.get('boot_loader', 0)} 件 / "
+        f"登録済み MOTD スクリプト "
+        f"{summary.get('motd_scripts', 0)} 件 / "
+        f"登録済み binfmt 設定 "
+        f"{summary.get('binfmt_config', 0)} 件 / "
+        f"登録済み at/incron "
+        f"{summary.get('scheduled_jobs', 0)} 件 / "
+        f"登録済み launchd "
+        f"{summary.get('launchd_jobs', 0)} 件 / "
+        f"登録済み監査設定 "
+        f"{summary.get('audit_config', 0)} 件 / "
+        f"登録済みログデーモン設定 "
+        f"{summary.get('syslog_config', 0)} 件 / "
+        f"登録済みファイアウォール設定 "
+        f"{summary.get('firewall_config', 0)} 件 / "
+        f"登録済み VPN 設定 "
+        f"{summary.get('vpn_config', 0)} 件 / "
+        f"登録済み fail2ban 設定 "
+        f"{summary.get('fail2ban_config', 0)} 件 / "
+        f"登録済み cloud-init 設定 "
+        f"{summary.get('cloud_init_config', 0)} 件 / "
+        f"登録済みコンテナ実行基盤設定 "
+        f"{summary.get('container_runtime_config', 0)} 件 / "
+        f"登録済みメール転送設定 "
+        f"{summary.get('mail_config', 0)} 件 / "
+        f"登録済みWebサーバー設定 "
+        f"{summary.get('web_server_config', 0)} 件 / "
+        f"登録済みDBサーバー設定 "
+        f"{summary.get('database_config', 0)} 件 / "
+        f"登録済みディレクトリ認証設定 "
+        f"{summary.get('directory_service_config', 0)} 件 / "
+        f"登録済みディスプレイマネージャー設定 "
+        f"{summary.get('display_manager_config', 0)} 件 / "
+        f"登録済みファイル共有設定 "
+        f"{summary.get('file_sharing_config', 0)} 件 / "
+        f"登録済みプロキシ設定 "
+        f"{summary.get('proxy_config', 0)} 件 / "
+        f"登録済みDNSサーバー設定 "
+        f"{summary.get('dns_server_config', 0)} 件 / "
+        f"登録済みDHCPサーバー設定 "
+        f"{summary.get('dhcp_server_config', 0)} 件 / "
+        f"登録済み時刻同期設定 "
+        f"{summary.get('time_sync_config', 0)} 件 / "
+        f"登録済みバックアップ設定 "
+        f"{summary.get('backup_config', 0)} 件 / "
+        f"登録済み監視設定 "
+        f"{summary.get('monitoring_config', 0)} 件 / "
+        f"登録済みメッセージ基盤設定 "
+        f"{summary.get('message_broker_config', 0)} 件 / "
+        f"登録済みCIランナー設定 "
+        f"{summary.get('ci_runner_config', 0)} 件 / "
+        f"登録済み強制アクセス制御設定 "
+        f"{summary.get('mac_policy_config', 0)} 件 / "
+        f"登録済みパッケージ署名鍵 "
+        f"{summary.get('package_signing_keys', 0)} 件 / "
+        f"登録済みアカウント既定値 "
+        f"{summary.get('account_defaults', 0)} 件 / "
+        f"登録済みマウント設定 "
+        f"{summary.get('mount_config', 0)} 件 / "
+        f"登録済みOpenSSL設定 "
+        f"{summary.get('openssl_config', 0)} 件 / "
+        f"登録済みGnuPG設定 "
+        f"{summary.get('gnupg_config', 0)} 件 / "
+        f"登録済みSSHホスト信頼 "
+        f"{summary.get('ssh_host_trust', 0)} 件 / "
+        f"登録済みHTTPクライアント設定 "
+        f"{summary.get('http_client_config', 0)} 件 / "
+        f"登録済みブラウザ拡張機能 "
+        f"{summary.get('browser_extensions', 0)} 件 / "
+        f"登録済みIDE拡張機能 "
+        f"{summary.get('ide_extensions', 0)} 件 / "
+        f"登録済みMCPサーバー "
+        f"{summary.get('mcp_servers', 0)} 件 / "
+        f"登録済みAIエージェントhooks "
+        f"{summary.get('agent_hooks', 0)} 件 / "
+        f"登録済みAIエージェント権限 "
+        f"{summary.get('agent_permissions', 0)} 件 / "
+        f"登録済みAIエージェント指示 "
+        f"{summary.get('agent_instructions', 0)} 件 / "
+        f"登録済み開発ツール自動実行 "
+        f"{summary.get('dev_autoexec', 0)} 件 / "
+        f"登録済みkubeconfig接続先 "
+        f"{summary.get('kubeconfig_trust', 0)} 件 / "
+        f"登録済みHelmリポジトリ "
+        f"{summary.get('helm_repos', 0)} 件 / "
+        f"登録済みTerraform CLI設定 "
+        f"{summary.get('terraform_config', 0)} 件 / "
+        f"登録済みAnsible設定 "
+        f"{summary.get('ansible_config', 0)} 件 / "
+        f"登録済みVagrant設定 "
+        f"{summary.get('vagrant_config', 0)} 件 / "
+        f"登録済みPackerプラグイン "
+        f"{summary.get('packer_plugins', 0)} 件\n")
     if summary["excluded_sources"]:
         out.write(
             f"無効ユーザー試行・失敗急増のある接続元 "
@@ -941,7 +3316,7 @@ def _delivery_diagnosis(args, channel="all") -> dict:
     present = os.path.exists(path)
     values, error, loadable = {}, None, True
     permissions, too_open = None, False
-    if present:
+    if present and ledger.posix_permissions_meaningful():
         try:
             mode = os.stat(path).st_mode & 0o777
             permissions = f"0o{mode:03o}"
@@ -949,8 +3324,7 @@ def _delivery_diagnosis(args, channel="all") -> dict:
         except OSError:
             permissions = None
         try:
-            with open(path, "rb") as f:
-                raw = f.read(CONFIG_MAX_BYTES + 1)
+            raw = _read_config_raw(path)
         except OSError:
             raw, values, error = None, None, "config_unreadable"
         if raw is not None and len(raw) > CONFIG_MAX_BYTES:
@@ -1012,10 +3386,12 @@ def _notify_check_pending(args, payload) -> dict:
         ledger_path = args.ledger or None
     if ledger_path is None:
         return {"count": None, "boundary": None, "deny": None,
+                "unknown": None,
                 "known": False, "reason": "ledger_path_unknown"}
     snap = ledger.snapshot(ledger_path)
     if not snap["ok"]:
         return {"count": None, "boundary": None, "deny": None,
+                "unknown": None,
                 "known": False,
                 "reason": snap["reason"] or "ledger_broken"}
     items = orina_notify.pending_findings(snap["rows"])
@@ -1025,6 +3401,9 @@ def _notify_check_pending(args, payload) -> dict:
                         if i["verdict"] == policy.BOUNDARY),
         "deny": sum(1 for i in items
                     if i["verdict"] == policy.DENY),
+        "unknown": sum(
+            1 for i in items
+            if i["verdict"] == orina_notify.UNKNOWN_VERDICT),
         "known": True, "reason": None,
     }
 
@@ -1052,7 +3431,7 @@ def _notify_check_maintenance(args):
             revocation_inventory = {}
     return orina_notify.maintenance_summary(
         restore_record, revocation_inventory,
-        as_of=datetime.now(orina_notify.JST).date())
+        as_of=orina_restore_record._today_date())
 
 
 def _notify_check(args, out, err) -> int:
@@ -1071,6 +3450,33 @@ def _notify_check(args, out, err) -> int:
         if value:
             draft_args += ["--" + flag.replace("_", "-"), value]
     payload["maintenance"] = _notify_check_maintenance(args)
+    # 台帳 verify が失敗する導入先では、設定がそろっていても
+    # 送信可能とは出さない。経路ごとの設定のそろいだけを残し、
+    # 初回送信手順・設定提示・下書き確認へは進ませず、次は
+    # verify だけにする (doctor と同じ優先順位)
+    payload["pending"] = _notify_check_pending(args, payload)
+    ledger_broken = not payload["pending"]["known"]
+    payload["ledger"] = {
+        "ok": not ledger_broken,
+        "verify_command": shlex.join(prefix + ["verify"]),
+    }
+    if ledger_broken:
+        payload["ready"] = False
+        if "ledger_broken" not in payload["blockers"]:
+            payload["blockers"].append("ledger_broken")
+        payload["next_actions"] = ["inspect_ledger"]
+        payload["first_send_procedure"] = None
+        payload["first_channel_setup_presentation"] = None
+        payload["maintenance_only_review"] = None
+        payload["waiting_for_boundary"] = None
+        payload["pending_review"] = None
+        if args.json:
+            out.write(json.dumps(payload, ensure_ascii=False,
+                                 indent=2) + "\n")
+        else:
+            out.write(orina_notify.render_delivery_diagnosis(
+                payload, lang=args.lang))
+        return 1
     payload["first_send_procedure"] = \
         orina_notify.first_send_procedure(
             payload, command_prefix=prefix, lang=args.lang,
@@ -1085,7 +3491,6 @@ def _notify_check(args, out, err) -> int:
     # 送信はせず、実 boundary が check で記録されるまで待つ形と
     # check への案内を出す。件数を確認できないときは0件と
     # 言わない。check は state / baseline も効くので引き継ぐ
-    payload["pending"] = _notify_check_pending(args, payload)
     check_prefix = ["orina"]
     for flag in ("config", "ledger", "state", "baseline"):
         value = getattr(args, flag, "")
@@ -1261,7 +3666,9 @@ def _notify_success_renotify_note(lang, payload, sent_at=None):
         if remaining:
             if sent_at is None:
                 sent_at = datetime.now(orina_notify.JST)
-            next_at = (sent_at + timedelta(hours=interval)) \
+            next_at = (sent_at + timedelta(
+                    hours=interval,
+                    seconds=ledger.CLOCK_SKEW_TOLERANCE_SECONDS)) \
                 .astimezone(orina_notify.JST).isoformat()
             note = (f"If there is no reaction, the next reminder "
                     f"can be sent after {next_at} "
@@ -1280,7 +3687,9 @@ def _notify_success_renotify_note(lang, payload, sent_at=None):
     if remaining:
         if sent_at is None:
             sent_at = datetime.now(orina_notify.JST)
-        next_at = (sent_at + timedelta(hours=interval)) \
+        next_at = (sent_at + timedelta(
+                hours=interval,
+                seconds=ledger.CLOCK_SKEW_TOLERANCE_SECONDS)) \
             .astimezone(orina_notify.JST).isoformat()
         note = (f"反応が無ければ次回再通知は {next_at} 以降"
                 f" ({sent}/{maximum}回送信、残り{remaining}回。"
@@ -1558,7 +3967,8 @@ def _doctor_payload(args) -> dict:
 
     ledger_info = {"present": None, "ok": None, "rows": None,
                    "broken_at": None, "reason": None}
-    pending = {"count": None, "deny": None, "boundary": None}
+    pending = {"count": None, "deny": None, "boundary": None,
+               "unknown": None}
     if ledger_path is None:
         ledger_info["reason"] = "ledger_path_unknown"
     else:
@@ -1576,6 +3986,10 @@ def _doctor_payload(args) -> dict:
                             if i["verdict"] == policy.DENY),
                 "boundary": sum(1 for i in items
                                 if i["verdict"] == policy.BOUNDARY),
+                "unknown": sum(
+                    1 for i in items
+                    if i["verdict"]
+                    == orina_notify.UNKNOWN_VERDICT),
             }
 
     notify = {"ready": diagnosis["ready"],
@@ -1589,15 +4003,19 @@ def _doctor_payload(args) -> dict:
                            else diagnosis["blockers"]),
               "warnings": diagnosis["warnings"]}
 
-    if not config_info["loadable"]:
+    if ledger_info["ok"] is False:
+        # 台帳が壊れていると分かれば、ベースライン欠けや設定
+        # 破損が重なっても verify が先。init・反応・対処承認へ
+        # 進ませない (台帳の置き場自体が不明なときは ok が
+        # None なので、ここには来ず設定側の案内になる)
+        next_action = "inspect_ledger"
+    elif not config_info["loadable"]:
         next_action = "fix_config"
     elif baseline["loadable"] is False or baseline["empty"]:
         # 空のベースラインが既にあると init は上書きせず止まる
         # ため、無い場合だけ init へ案内する
         next_action = ("run_init" if baseline["present"] is False
                        else "fix_baseline")
-    elif ledger_info["ok"] is False:
-        next_action = "inspect_ledger"
     elif not ledger_info["rows"]:
         next_action = "run_check"
     elif pending["count"]:
@@ -1609,7 +4027,7 @@ def _doctor_payload(args) -> dict:
     else:
         next_action = "continue_checks"
     # 全部そろって未反応0件でも、送る下書きは無い。notify-check
-    # と揃え、合成・テスト送信はせず実 boundary / deny が出る
+    # と揃え、合成・テスト送信はせず実 boundary / deny / unknown が出る
     # まで初回送信を待ち、check の定期実行を続ける形を出す。
     # 未反応あり・不足あり・件数不明では待つ形を出さない
     waiting = None
@@ -1722,14 +4140,15 @@ def _render_doctor(payload, lang="ja") -> str:
             "unreacted: unknown" if pending["count"] is None else
             f"unreacted: {pending['count']} "
             f"(deny {pending['deny']} / "
-            f"boundary {pending['boundary']})")
+            f"boundary {pending['boundary']} / "
+            f"unknown {pending['unknown']})")
         waiting = payload.get("waiting_for_boundary")
         if waiting:
             lines.append(
-                "waiting: no unreacted boundary / deny, so "
+                "waiting: no unreacted boundary / deny / unknown, so "
                 "there is no draft to send. Do not send a "
                 "synthetic or test message; the first send "
-                "waits until a real boundary / deny is "
+                "waits until a real boundary / deny / unknown is "
                 f"recorded. Keep running check regularly "
                 f"({waiting['check_command']}; if the source "
                 "is not the journal, add the --log etc. used "
@@ -1835,13 +4254,14 @@ def _render_doctor(payload, lang="ja") -> str:
             "未反応: 不明" if pending["count"] is None else
             f"未反応: {pending['count']} 件 "
             f"(deny {pending['deny']} / "
-            f"boundary {pending['boundary']})")
+            f"boundary {pending['boundary']} / "
+            f"unknown {pending['unknown']})")
         waiting = payload.get("waiting_for_boundary")
         if waiting:
             lines.append(
-                "待機: 未反応の boundary / deny は0件で、送る"
+                "待機: 未反応の boundary / deny / unknown は0件で、送る"
                 "下書きは無い。合成・テスト送信はせず、実 "
-                "boundary / deny が記録されるまで初回送信は"
+                "boundary / deny / unknown が記録されるまで初回送信は"
                 f"待つ。check の定期実行を続ける "
                 f"({waiting['check_command']}。取得先が "
                 "journal でなければ init / check で使った "
@@ -1915,8 +4335,123 @@ def _systemd_quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _launchd_draft(label: str, argv: list, home_env: str,
+                   interval: str, minute: int) -> dict:
+    """macOS launchd (LaunchAgent) の下書き。設置はしない。
+
+    ProgramArguments はシェルを介さない配列なので、空白や % を
+    含むパスもそのまま渡る。plistlib で生成するため XML の
+    エスケープ漏れは起きない。スリープ中に過ぎた時刻は
+    起床時にまとめて1回実行される (launchd の仕様)。
+    """
+    calendar = {"Minute": minute}
+    if interval != "hourly":
+        calendar = {"Hour": 9, "Minute": minute}
+    plist = {"Label": label,
+             "ProgramArguments": list(argv),
+             "StartCalendarInterval": calendar,
+             "RunAtLoad": False}
+    if home_env:
+        plist["EnvironmentVariables"] = {"ORINA_HOME": home_env}
+    return {
+        "label": label,
+        "plist_file": f"~/Library/LaunchAgents/{label}.plist",
+        "plist": plistlib.dumps(plist).decode("utf-8"),
+    }
+
+
+def _windows_task_draft(task_name: str, argv: list, home_env: str,
+                        interval: str, minute: int) -> dict:
+    """Windows タスクスケジューラ XML の下書き。設置はしない。
+
+    引数は list2cmdline で Windows の引用規則に合わせ、XML は
+    ElementTree で生成するためエスケープ漏れは起きない。
+    タスクには環境変数を直接書けないため、ORINA_HOME がある
+    場合だけ PowerShell 経由で渡す (単一引用符内では $ も %
+    も展開されず、引用符自体は二重化して逃がす)。ログオン中
+    だけ回る InteractiveToken で、逃した時刻は StartWhenAvailable
+    で次に使えるようになった時点で1回実行される。
+    """
+    ns = "http://schemas.microsoft.com/windows/2004/02/mit/task"
+    ET.register_namespace("", ns)
+
+    def el(parent, tag, text=None, **attrs):
+        node = ET.SubElement(parent, f"{{{ns}}}{tag}", attrs)
+        if text is not None:
+            node.text = text
+        return node
+
+    task = ET.Element(f"{{{ns}}}Task", {"version": "1.2"})
+    info = el(task, "RegistrationInfo")
+    el(info, "Description",
+       f"Orina {task_name.rsplit('-', 1)[-1]} (record only)")
+    triggers = el(task, "Triggers")
+    trigger = el(triggers, "CalendarTrigger")
+    hour = 0 if interval == "hourly" else 9
+    el(trigger, "StartBoundary",
+       f"2026-01-01T{hour:02d}:{minute:02d}:00")
+    el(trigger, "Enabled", "true")
+    if interval == "hourly":
+        repetition = el(trigger, "Repetition")
+        el(repetition, "Interval", "PT1H")
+        el(repetition, "Duration", "P1D")
+        el(repetition, "StopAtDurationEnd", "false")
+    schedule = el(trigger, "ScheduleByDay")
+    el(schedule, "DaysInterval", "1")
+    principals = el(task, "Principals")
+    principal = el(principals, "Principal", id="Author")
+    el(principal, "LogonType", "InteractiveToken")
+    el(principal, "RunLevel", "LeastPrivilege")
+    settings = el(task, "Settings")
+    for tag, text in (
+            ("MultipleInstancesPolicy", "IgnoreNew"),
+            ("DisallowStartIfOnBatteries", "false"),
+            ("StopIfGoingOnBatteries", "false"),
+            ("AllowHardTerminate", "true"),
+            ("StartWhenAvailable", "true"),
+            ("RunOnlyIfNetworkAvailable", "false"),
+            ("AllowStartOnDemand", "true"),
+            ("Enabled", "true"),
+            ("Hidden", "false"),
+            ("RunOnlyIfIdle", "false"),
+            ("WakeToRun", "false"),
+            ("ExecutionTimeLimit", "PT2H"),
+            ("Priority", "7")):
+        el(settings, tag, text)
+    actions = el(task, "Actions", Context="Author")
+    action = el(actions, "Exec")
+    if home_env:
+        def ps_quote(value):
+            return "'" + value.replace("'", "''") + "'"
+        script = (
+            f"$env:ORINA_HOME={ps_quote(home_env)}; "
+            f"& {ps_quote(argv[0])} "
+            + " ".join(ps_quote(v) for v in argv[1:])
+            + "; if ($null -eq $LASTEXITCODE) { exit 1 }; "
+              "exit $LASTEXITCODE")
+        command = "powershell.exe"
+        arguments = subprocess.list2cmdline(
+            ["-NoProfile", "-NonInteractive", "-Command", script])
+    else:
+        command = argv[0]
+        arguments = subprocess.list2cmdline(argv[1:])
+    el(action, "Command", command)
+    el(action, "Arguments", arguments)
+    ET.indent(task)
+    # schtasks /XML は UTF-16 の XML を受ける。宣言と保存形式を
+    # そろえるため、宣言は UTF-16 とし設置手順でその保存を促す
+    xml = ('<?xml version="1.0" encoding="UTF-16"?>\n'
+           + ET.tostring(task, encoding="unicode") + "\n")
+    return {
+        "task_name": task_name,
+        "xml_file": f"{task_name}.xml",
+        "xml": xml,
+        "orina_home_via_powershell_wrapper": bool(home_env),
+    }
+
+
 def _schedule_draft_payload(args) -> dict:
-    """check の定期実行 (systemd user timer / cron) の下書き。
+    """check の定期実行 (systemd / cron / launchd / Windows) の下書き。
 
     設置はしない。取得先 (--log / --journal / --since) と置き場
     (--config 等・ORINA_HOME) を引き継ぎ、設定内の windows_hosts は
@@ -1924,8 +4459,16 @@ def _schedule_draft_payload(args) -> dict:
     しても check が止まる形の下書きを出さず ConfigError で止める。
     """
     executable = os.path.expanduser(args.executable)
+    patrol = getattr(args, "patrol", False)
+    patrol_extras = [getattr(args, "patrol_restore_record", ""),
+                     getattr(args, "patrol_revocation_inventory", ""),
+                     *getattr(args, "patrol_secret_path", [])]
+    if not patrol and (getattr(args, "patrol_tailnet", False)
+                       or any(patrol_extras)):
+        raise ConfigError(
+            "--patrol-* は --patrol と一緒に指定する")
     values = [executable, args.since, args.config, args.ledger,
-              args.state, args.baseline, *args.log]
+              args.state, args.baseline, *args.log, *patrol_extras]
     home_env = os.environ.get("ORINA_HOME", "")
     values.append(home_env)
     if any(any(c in v for c in "\n\r\0") for v in values):
@@ -1935,7 +4478,10 @@ def _schedule_draft_payload(args) -> dict:
             "--executable は絶対パスで書く (既定は venv の orina)")
     config = _load_config(args)
     windows_hosts = len(config.get("windows_hosts") or [])
-    journal = args.journal or (not args.log and not windows_hosts)
+    windows_event_log = getattr(args, "windows_event_log", False)
+    journal = args.journal or (
+        not args.log and not windows_hosts
+        and not windows_event_log)
     if args.since and not journal:
         raise ConfigError("--since は --journal と一緒に指定する")
     since = args.since or (
@@ -1954,9 +4500,12 @@ def _schedule_draft_payload(args) -> dict:
         argv += ["--log", log]
     if journal:
         argv += ["--journal", "--since", since]
-    source = ("log+journal" if args.log and journal else
-              "log" if args.log else
-              "journal" if journal else "windows_hosts")
+    if windows_event_log:
+        argv.append("--windows-event-log")
+    parts = (["log"] if args.log else []) + \
+        (["journal"] if journal else []) + \
+        (["windows_event_log"] if windows_event_log else [])
+    source = "+".join(parts) if parts else "windows_hosts"
     on_calendar = "hourly" if args.interval == "hourly" else "daily"
     cron_when = "7 * * * *" if args.interval == "hourly" \
         else "7 9 * * *"
@@ -2016,6 +4565,83 @@ def _schedule_draft_payload(args) -> dict:
     if home_env:
         doctor_command = (f"ORINA_HOME={shlex.quote(home_env)} "
                           + doctor_command)
+    patrol_payload = None
+    if patrol:
+        # check と同じ置き場を引き継ぐ。接続先は設定から読むため
+        # 下書きへは出さない。時刻は check (:07) とずらし、台帳への
+        # 同時記録を避ける。tailnet は明示指定時だけ入れ、初回実行の
+        # ベースライン受け入れを含むことを下書き側でも明記する。
+        patrol_argv = [executable]
+        for flag, value in (("--config", args.config),
+                            ("--ledger", args.ledger),
+                            ("--state", args.state),
+                            ("--baseline", args.baseline)):
+            if value:
+                patrol_argv += [flag, value]
+        patrol_argv.append("patrol")
+        if getattr(args, "patrol_tailnet", False):
+            patrol_argv.append("--tailnet")
+        for path in getattr(args, "patrol_secret_path", []):
+            patrol_argv += ["--secret-path", path]
+        if getattr(args, "patrol_restore_record", ""):
+            patrol_argv += ["--restore-record",
+                            args.patrol_restore_record]
+        if getattr(args, "patrol_revocation_inventory", ""):
+            patrol_argv += ["--revocation-inventory",
+                            args.patrol_revocation_inventory]
+        patrol_on_calendar = ("*:37:00" if args.interval == "hourly"
+                              else "*-*-* 09:37:00")
+        patrol_cron_when = ("37 * * * *" if args.interval == "hourly"
+                            else "37 9 * * *")
+        patrol_service = (
+            "[Unit]\n"
+            "Description=Orina read-only patrol (record only)\n"
+            "\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            + env_line
+            + "ExecStart="
+            + " ".join(_systemd_quote(v) for v in patrol_argv) + "\n")
+        patrol_timer = (
+            "[Unit]\n"
+            "Description=Run Orina patrol regularly\n"
+            "\n"
+            "[Timer]\n"
+            f"OnCalendar={patrol_on_calendar}\n"
+            "Persistent=true\n"
+            "RandomizedDelaySec=5min\n"
+            "\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n")
+        patrol_cron_command = shlex.join(patrol_argv)
+        if home_env:
+            patrol_cron_command = (
+                f"ORINA_HOME={shlex.quote(home_env)} "
+                + patrol_cron_command)
+        patrol_before = patrol_cron_command
+        patrol_payload = {
+            "argv": patrol_argv,
+            "tailnet": bool(getattr(args, "patrol_tailnet", False)),
+            "tailnet_first_run_accepts_baseline": bool(
+                getattr(args, "patrol_tailnet", False)),
+            "systemd": {
+                "service_file": "~/.config/systemd/user/"
+                                "orina-patrol.service",
+                "service": patrol_service,
+                "timer_file": "~/.config/systemd/user/"
+                              "orina-patrol.timer",
+                "timer": patrol_timer,
+            },
+            "cron": {"line": f"{patrol_cron_when} "
+                             + patrol_cron_command.replace("%", "\\%")},
+            "launchd": _launchd_draft(
+                "local.orina.patrol", patrol_argv, home_env,
+                args.interval, 37),
+            "windows": _windows_task_draft(
+                "orina-patrol", patrol_argv, home_env,
+                args.interval, 37),
+            "before_install_patrol_command": patrol_before,
+        }
     steps = {
         "ja": {
             "systemd": [
@@ -2033,6 +4659,29 @@ def _schedule_draft_payload(args) -> dict:
                 "あれば重ねず置き換える)",
                 "crontab -l で入った行を確かめる",
             ],
+            "launchd": [
+                "上の plist を ~/Library/LaunchAgents/"
+                "local.orina.check.plist として保存する"
+                " (既にあれば重ねず置き換える)",
+                "plutil -lint ~/Library/LaunchAgents/"
+                "local.orina.check.plist で書式を確かめる",
+                "launchctl bootstrap gui/$(id -u) "
+                "~/Library/LaunchAgents/local.orina.check.plist",
+                "launchctl print gui/$(id -u)/local.orina.check で"
+                "登録と次回時刻を確かめる",
+                "外すときは launchctl bootout gui/$(id -u)/"
+                "local.orina.check してから plist を消す",
+            ],
+            "windows": [
+                "上の XML を orina-check.xml として UTF-16 (Unicode) "
+                "で保存する (既にあれば重ねず置き換える)",
+                'schtasks /Create /TN "Orina\\orina-check" '
+                "/XML orina-check.xml /F",
+                'schtasks /Query /TN "Orina\\orina-check" /V /FO LIST '
+                "で登録と次回時刻を確かめる (ログオン中だけ回る)",
+                '外すときは schtasks /Delete /TN "Orina\\orina-check" '
+                "/F してから XML を消す",
+            ],
         },
         "en": {
             "systemd": [
@@ -2049,6 +4698,31 @@ def _schedule_draft_payload(args) -> dict:
                 "Add the line above with crontab -e (replace any "
                 "existing orina check line instead of duplicating it)",
                 "Verify with crontab -l",
+            ],
+            "launchd": [
+                "Save the plist above as ~/Library/LaunchAgents/"
+                "local.orina.check.plist (replace any existing one "
+                "instead of duplicating it)",
+                "Check the format: plutil -lint "
+                "~/Library/LaunchAgents/local.orina.check.plist",
+                "launchctl bootstrap gui/$(id -u) "
+                "~/Library/LaunchAgents/local.orina.check.plist",
+                "Verify registration and the next run: launchctl "
+                "print gui/$(id -u)/local.orina.check",
+                "To remove it: launchctl bootout gui/$(id -u)/"
+                "local.orina.check, then delete the plist",
+            ],
+            "windows": [
+                "Save the XML above as orina-check.xml in UTF-16 "
+                "(Unicode) encoding (replace any existing one "
+                "instead of duplicating it)",
+                'schtasks /Create /TN "Orina\\orina-check" '
+                "/XML orina-check.xml /F",
+                'Verify registration and the next run: schtasks '
+                '/Query /TN "Orina\\orina-check" /V /FO LIST '
+                "(it runs only while you are logged on)",
+                'To remove it: schtasks /Delete /TN '
+                '"Orina\\orina-check" /F, then delete the XML',
             ],
         },
     }[args.lang]
@@ -2069,6 +4743,24 @@ def _schedule_draft_payload(args) -> dict:
         },
         "cron": {"line": cron_line,
                  "install_steps": steps["cron"]},
+        # macOS には journald が無い。取得先が journal のまま
+        # launchd へ入れると check が毎回止まるため、その場合は
+        # --log 指定で下書きを取り直す必要があると明示する
+        "launchd": {
+            **_launchd_draft("local.orina.check", argv, home_env,
+                             args.interval, 7),
+            "journal_source_unavailable_on_macos": journal,
+            "install_steps": steps["launchd"],
+        },
+        # Windows にも journald は無い。launchd と同じく、その
+        # まま入れず --log で取り直す必要があると明示する
+        "windows": {
+            **_windows_task_draft("orina-check", argv, home_env,
+                                  args.interval, 7),
+            "journal_source_unavailable_on_windows": journal,
+            "install_steps": steps["windows"],
+        },
+        "patrol": patrol_payload,
         "before_install_check_command": before_check_command,
         "after_install_doctor_command": doctor_command,
     }
@@ -2078,9 +4770,11 @@ def _render_schedule_draft(payload: dict, lang: str) -> str:
     en = lang == "en"
     lines = [
         ("Schedule draft only; nothing was installed. Install "
-         "either systemd or cron, not both." if en else
+         "only one of systemd, cron, launchd (macOS), or the "
+         "Windows Task Scheduler." if en else
          "定期実行の下書きだけを出した。設置はしていない。"
-         "systemd と cron のどちらか一方だけを入れる。"),
+         "systemd・cron・launchd (macOS)・Windows "
+         "タスクスケジューラのどれか一つだけを入れる。"),
     ]
     if payload["windows_hosts_in_config"]:
         lines.append(
@@ -2123,25 +4817,151 @@ def _render_schedule_draft(payload: dict, lang: str) -> str:
     ]
     lines += [f"  {i}. {s}" for i, s in
               enumerate(payload["cron"]["install_steps"], 1)]
+    launchd = payload["launchd"]
+    lines += [
+        "",
+        ("[launchd (macOS LaunchAgent)]" if en else
+         "[launchd (macOS LaunchAgent)]"),
+        f"--- {launchd['plist_file']}",
+        launchd["plist"].rstrip(),
+    ]
+    if launchd["journal_source_unavailable_on_macos"]:
+        lines.append(
+            ("Note: this draft reads journald, which macOS does "
+             "not have. On macOS, re-run schedule-draft with --log "
+             "pointing at the SSH auth log instead of installing "
+             "this plist as-is." if en else
+             "注意: この下書きの取得先は journald で、macOS には"
+             "無い。macOS ではこの plist をそのまま入れず、--log で"
+             "SSH認証ログを指定して schedule-draft を取り直す。"))
+    lines.append(("Install (you run these):" if en else
+                  "設置 (本人が行う):"))
+    lines += [f"  {i}. {s}" for i, s in
+              enumerate(launchd["install_steps"], 1)]
+    windows = payload["windows"]
+    lines += [
+        "",
+        ("[Windows Task Scheduler]" if en else
+         "[Windows タスクスケジューラ]"),
+        f"--- {windows['xml_file']}",
+        windows["xml"].rstrip(),
+    ]
+    if windows["journal_source_unavailable_on_windows"]:
+        lines.append(
+            ("Note: this draft reads journald, which Windows "
+             "does not have. On Windows, re-run schedule-draft "
+             "with --windows-event-log (reads the local "
+             "OpenSSH/Operational event log) or --log pointing "
+             "at the SSH auth log instead of installing this "
+             "XML as-is." if en else
+             "注意: この下書きの取得先は journald で、Windows "
+             "には無い。Windows ではこの XML をそのまま入れず、"
+             "--windows-event-log (ローカルの "
+             "OpenSSH/Operational イベントログを読む) か "
+             "--log でSSH認証ログを指定して schedule-draft を"
+             "取り直す。"))
+    lines.append(("Install (you run these):" if en else
+                  "設置 (本人が行う):"))
+    lines += [f"  {i}. {s}" for i, s in
+              enumerate(windows["install_steps"], 1)]
+    patrol = payload.get("patrol")
+    if patrol:
+        lines += [
+            "",
+            (("[patrol: read-only patrol on the same interval, "
+              "offset from check so they do not record at the same "
+              "time. Install it the same way as check (systemd, "
+              "cron, launchd, or Windows, matching the one "
+              "you chose); "
+              "nothing was "
+              "installed. Before installing, run this once by hand; "
+              "it records findings to the ledger like a normal "
+              "patrol and sends nothing:") if en else
+             ("[patrol: check と同じ間隔で、同時記録を避けて時刻を"
+              "ずらした読み取り巡回。設置は check と同じ方式 "
+              "(systemd・cron・launchd・Windows の選んだもの) "
+              "で行い、"
+              "ここでは設置"
+              "していない。設置前に手で1回回す。通常の patrol と"
+              "同じく所見を台帳へ記録するが送信はしない:")),
+            f"  {patrol['before_install_patrol_command']}",
+        ]
+        if patrol["tailnet"]:
+            lines.append(
+                ("Note: --tailnet is included, so the first patrol "
+                 "run records the current devices as the baseline "
+                 "(acceptance). Confirm there is no unknown device "
+                 "before installing." if en else
+                 "注意: --tailnet 入りのため初回 patrol で現構成が"
+                 "ベースラインになる (受け入れを含む)。設置前に"
+                 "覚えのない端末が無いか確かめる。"))
+        lines += [
+            f"--- {patrol['systemd']['service_file']}",
+            patrol["systemd"]["service"].rstrip(),
+            f"--- {patrol['systemd']['timer_file']}",
+            patrol["systemd"]["timer"].rstrip(),
+            ("[patrol cron]" if en else "[patrol cron]"),
+            patrol["cron"]["line"],
+            ("[patrol launchd (macOS)]" if en else
+             "[patrol launchd (macOS)]"),
+            f"--- {patrol['launchd']['plist_file']}",
+            patrol["launchd"]["plist"].rstrip(),
+            ("[patrol Windows Task Scheduler]" if en else
+             "[patrol Windows タスクスケジューラ]"),
+            f"--- {patrol['windows']['xml_file']}",
+            patrol["windows"]["xml"].rstrip(),
+        ]
     lines += [
         "",
         (("After installing either one, confirm the setup "
           "(baseline, ledger, notification settings, unreacted "
           "findings) with this one read-only command. It does "
           "not verify the timer itself; use list-timers / "
-          "crontab -l above for that:")
+          "crontab -l / launchctl print / schtasks /Query "
+          "above for that:")
          if en else
          ("どちらを設置した場合も、設置後に導入状態 "
           "(ベースライン・台帳・通知設定・未反応) を"
           "読み取りのみのこの1コマンドで確認する。"
           "タイマー自体の設置は確かめないので、それは上の "
-          "list-timers / crontab -l で見る:")),
+          "list-timers / crontab -l / launchctl print / "
+          "schtasks /Query で見る:")),
         f"  {payload['after_install_doctor_command']}",
     ]
     return "\n".join(lines) + "\n"
 
 
 def _schedule_draft(args, out, err) -> int:
+    # 台帳チェーンが切れている導入先では、定期実行の設置提示へ
+    # 進まない。check / patrol は記録前に止まるため、設置しても
+    # 毎回止まる下書きを承認提示として出さず、verify を先に出す
+    # (doctor と同じ優先順位。台帳が無い新規導入は通る。設定が
+    # 読めず台帳の置き場が不明なときは、明示した台帳か既定の
+    # 台帳が壊れている場合だけここで止め、それ以外は設定側の
+    # エラーへ落とす)
+    try:
+        ledger_path = _paths(args, _load_config(args))[0]
+    except ConfigError:
+        ledger_path = args.ledger or os.path.join(
+            _home(), "ledger.jsonl")
+    if not ledger.verify(ledger_path)["ok"]:
+        prefix = ["orina"]
+        for flag in ("config", "ledger"):
+            value = getattr(args, flag, "")
+            if value:
+                prefix += [f"--{flag}", value]
+        verify_command = shlex.join(prefix + ["verify"])
+        if getattr(args, "lang", "ja") == "en":
+            err.write(
+                "The ledger chain is broken, so no schedule "
+                "draft is shown. Run verify first: "
+                f"{verify_command}\n")
+        else:
+            err.write(
+                "台帳チェーンが切れているため定期実行の下書きを"
+                f"出さない。先に verify を実行する: "
+                f"{verify_command}\n")
+        return 1
     try:
         payload = _schedule_draft_payload(args)
     except ConfigError as exc:
@@ -2178,6 +4998,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="SSHログファイル (複数可。無ければ journal)")
     init.add_argument("--journal", action="store_true",
                       help="journald の sshd ログを読む (既定)")
+    init.add_argument("--windows-event-log", action="store_true",
+                      help="Windows単体でローカルの "
+                           "OpenSSH/Operational イベントログを"
+                           "読む (読み取りのみ)")
     init.add_argument("--since", default="7 days ago",
                       help="journal の対象期間 (既定 7 days ago)")
     init.add_argument("--authorized-keys", action="append", default=[],
@@ -2185,6 +5009,487 @@ def build_parser() -> argparse.ArgumentParser:
                            "~/.ssh/authorized_keys があれば読む)")
     init.add_argument("--no-authorized-keys", action="store_true",
                       help="authorized_keys を読まない")
+    init.add_argument("--user-unit-dir", action="append", default=[],
+                      metavar="PATH",
+                      help="登録する systemd user ユニットの置き場"
+                           " (複数指定可。未指定なら "
+                           "~/.config/systemd/user と "
+                           "~/.local/share/systemd/user)")
+    init.add_argument("--no-user-units", action="store_true",
+                      help="systemd user ユニットを登録しない")
+    init.add_argument("--no-crontab", action="store_true",
+                      help="crontab を登録しない")
+    init.add_argument("--no-shell-rc", action="store_true",
+                      help="シェル起動ファイルを登録しない")
+    init.add_argument("--no-autostart", action="store_true",
+                      help="XDG autostart を登録しない")
+    init.add_argument("--no-git-config", action="store_true",
+                      help="git 設定の実行系キーを登録しない")
+    init.add_argument("--no-environment-d", action="store_true",
+                      help="environment.d の危険な環境変数を"
+                           "登録しない")
+    init.add_argument("--no-ssh-config", action="store_true",
+                      help="SSH クライアント設定の実行系指令を"
+                           "登録しない")
+    init.add_argument("--no-dbus-services", action="store_true",
+                      help="D-Bus ユーザーサービスの実行系行を"
+                           "登録しない")
+    init.add_argument("--no-desktop-entries", action="store_true",
+                      help="デスクトップ項目の実行系行を"
+                           "登録しない")
+    init.add_argument("--no-python-startup", action="store_true",
+                      help="Python 起動時実行 (.pth の import 行・"
+                           "usercustomize.py 等) を登録しない")
+    init.add_argument("--no-native-messaging",
+                      action="store_true",
+                      help="ブラウザ Native Messaging ホスト"
+                           "定義を登録しない")
+    init.add_argument("--no-fish-startup", action="store_true",
+                      help="fish 起動ファイル (config.fish・"
+                           "conf.d・functions) を登録しない")
+
+    init.add_argument("--no-gradle-init", action="store_true",
+                      help="Gradle 初期化スクリプト "
+                           "(~/.gradle/init.gradle・init.d) を"
+                           "登録しない")
+    init.add_argument("--no-editor-startup",
+                      action="store_true",
+                      help="エディタ起動ファイル (.vimrc・"
+                           "nvim init/plugin・Emacs init) を"
+                           "登録しない")
+    init.add_argument("--no-terminal-startup",
+                      action="store_true",
+                      help="tmux/screen 起動ファイル "
+                           "(.tmux.conf・.screenrc) を"
+                           "登録しない")
+    init.add_argument("--no-credential-exec",
+                      action="store_true",
+                      help="クラウドCLI資格情報の実行系設定 "
+                           "(AWS credential_process・"
+                           "kubeconfig exec・Docker "
+                           "credential helper) を登録しない")
+    init.add_argument("--no-session-startup",
+                      action="store_true",
+                      help="ログイン時起動スクリプト "
+                           "(.xprofile・.xinitrc・"
+                           "plasma-workspace・"
+                           "autostart-scripts) を登録しない")
+
+    init.add_argument("--no-systemd-generators",
+                      action="store_true",
+                      help="systemd user generator "
+                           "(user-generators・"
+                           "user-environment-generators) を"
+                           "登録しない")
+    init.add_argument("--no-package-config",
+                      action="store_true",
+                      help="パッケージマネージャ取得先設定 "
+                           "(pip・uv・npm・Cargo・RubyGems・"
+                           "conda) を登録しない")
+    init.add_argument("--no-alt-shell-startup",
+                      action="store_true",
+                      help="PowerShell・Nushell・xonsh・"
+                           "Elvish 起動ファイルを登録しない")
+    init.add_argument("--no-windows-autostart",
+                      action="store_true",
+                      help="Windows 自動起動項目 (レジストリ "
+                           "Run/RunOnce・スタートアップ"
+                           "フォルダ) を登録しない")
+    init.add_argument("--no-windows-tasks",
+                      action="store_true",
+                      help="Windows タスクスケジューラ定義 "
+                           "(System32\\Tasks) を登録しない")
+    init.add_argument("--no-windows-services",
+                      action="store_true",
+                      help="Windows サービス登録 "
+                           "(HKLM\\SYSTEM\\CurrentControlSet"
+                           "\\Services) を登録しない")
+    init.add_argument("--no-windows-registry-persistence",
+                      action="store_true",
+                      help="Windows レジストリ永続化項目 "
+                           "(Winlogon・IFEO Debugger・"
+                           "AppInit_DLLs・Active Setup・"
+                           "BootExecute・LSA パッケージ) を"
+                           "登録しない")
+    init.add_argument("--no-windows-wmi-persistence",
+                      action="store_true",
+                      help="Windows WMI イベント購読 "
+                           "(root\\subscription のフィルター・"
+                           "コンシューマー・バインディング) を"
+                           "登録しない")
+    init.add_argument("--no-ld-preload",
+                      action="store_true",
+                      help="ld.so.preload・ld.so.conf 検索パス"
+                           "を登録しない")
+    init.add_argument("--no-system-cron",
+                      action="store_true",
+                      help="システム cron (/etc/crontab・"
+                           "cron.d・cron.daily 等) を登録しない")
+    init.add_argument("--no-system-units",
+                      action="store_true",
+                      help="システム systemd ユニット "
+                           "(/etc/systemd/system 等) を"
+                           "登録しない")
+    init.add_argument("--no-pam-config",
+                      action="store_true",
+                      help="PAM 設定 (/etc/pam.d・"
+                           "/etc/security) を登録しない")
+    init.add_argument("--no-sudoers-config",
+                      action="store_true",
+                      help="sudoers (/etc/sudoers・"
+                           "/etc/sudoers.d) を登録しない")
+    init.add_argument("--no-privileged-accounts",
+                      action="store_true",
+                      help="特権アカウント (/etc/passwd・"
+                           "/etc/group) を登録しない")
+    init.add_argument("--no-udev-rules",
+                      action="store_true",
+                      help="udev ルール (udev/rules.d) を"
+                           "登録しない")
+    init.add_argument("--no-kernel-module-config",
+                      action="store_true",
+                      help="カーネルモジュール設定 "
+                           "(modprobe.d・modules-load.d・"
+                           "/etc/modules) を登録しない")
+    init.add_argument("--no-apt-config",
+                      action="store_true",
+                      help="apt 設定 (/etc/apt/apt.conf・"
+                           "apt.conf.d) を登録しない")
+    init.add_argument("--no-system-shell-startup",
+                      action="store_true",
+                      help="システム共通シェル起動ファイル "
+                           "(/etc/profile・profile.d・"
+                           "bash.bashrc・zsh・fish) を"
+                           "登録しない")
+    init.add_argument("--no-ca-trust",
+                      action="store_true",
+                      help="ローカルCA信頼アンカー "
+                           "(/usr/local/share/"
+                           "ca-certificates 等) を登録しない")
+    init.add_argument("--no-name-resolution",
+                      action="store_true",
+                      help="名前解決設定 (/etc/hosts・"
+                           "resolv.conf・nsswitch.conf・"
+                           "systemd-resolved) を登録しない")
+    init.add_argument("--no-system-package-repos",
+                      action="store_true",
+                      help="システムパッケージ取得先 "
+                           "(apt sources・dnf/yum・"
+                           "pacman・apk 等) を登録しない")
+    init.add_argument("--no-system-generators",
+                      action="store_true",
+                      help="システム systemd generator "
+                           "(/etc/systemd の "
+                           "system-generators・"
+                           "system-environment-generators 等) "
+                           "を登録しない")
+    init.add_argument("--no-polkit-rules",
+                      action="store_true",
+                      help="polkit ルール "
+                           "(/etc/polkit-1/rules.d・"
+                           "localauthority 等) を登録しない")
+    init.add_argument("--no-network-hooks",
+                      action="store_true",
+                      help="ネットワーク接続時フック "
+                           "(/etc/NetworkManager/dispatcher.d・"
+                           "ifupdown・dhclient・ppp 等) を"
+                           "登録しない")
+    init.add_argument("--no-logrotate-config",
+                      action="store_true",
+                      help="logrotate 設定 "
+                           "(/etc/logrotate.conf・"
+                           "logrotate.d) を登録しない")
+    init.add_argument("--no-sysctl-config",
+                      action="store_true",
+                      help="sysctl 設定 "
+                           "(/etc/sysctl.conf・"
+                           "sysctl.d) を登録しない")
+    init.add_argument("--no-sysv-init",
+                      action="store_true",
+                      help="SysV init スクリプト "
+                           "(/etc/init.d・rc*.d・"
+                           "rc.local) を登録しない")
+    init.add_argument("--no-tmpfiles-sysusers",
+                      action="store_true",
+                      help="tmpfiles/sysusers 設定 "
+                           "(tmpfiles.d・sysusers.d) を"
+                           "登録しない")
+    init.add_argument("--no-boot-hooks",
+                      action="store_true",
+                      help="起動イメージ生成フック "
+                           "(initramfs-tools・dracut・"
+                           "kernel-install) を登録しない")
+    init.add_argument("--no-boot-loader",
+                      action="store_true",
+                      help="ブートローダー設定 "
+                           "(grub.d・/etc/default/grub・"
+                           "systemd-boot エントリ等) を"
+                           "登録しない")
+    init.add_argument("--no-motd-scripts",
+                      action="store_true",
+                      help="MOTD スクリプト "
+                           "(/etc/update-motd.d) を"
+                           "登録しない")
+    init.add_argument("--no-binfmt-config",
+                      action="store_true",
+                      help="binfmt 設定 "
+                           "(binfmt.d) を登録しない")
+    init.add_argument("--no-scheduled-jobs",
+                      action="store_true",
+                      help="at ジョブと incron テーブルを"
+                           "登録しない")
+    init.add_argument("--no-launchd-jobs",
+                      action="store_true",
+                      help="macOS launchd ジョブ "
+                           "(LaunchAgents/Daemons) を"
+                           "登録しない")
+    init.add_argument("--no-audit-config",
+                      action="store_true",
+                      help="Linux 監査設定 "
+                           "(etc/audit・etc/audisp) を"
+                           "登録しない")
+    init.add_argument("--no-syslog-config",
+                      action="store_true",
+                      help="ログデーモン設定 "
+                           "(etc/rsyslog.conf・etc/rsyslog.d・"
+                           "etc/syslog-ng) を登録しない")
+    init.add_argument("--no-firewall-config",
+                      action="store_true",
+                      help="ファイアウォール設定 "
+                           "(etc/nftables.conf・etc/iptables・"
+                           "etc/ufw・etc/firewalld) を登録しない")
+    init.add_argument("--no-vpn-config",
+                      action="store_true",
+                      help="VPN 設定 "
+                           "(etc/wireguard・etc/openvpn・"
+                           "etc/ipsec.conf・etc/swanctl) を"
+                           "登録しない")
+    init.add_argument("--no-fail2ban-config",
+                      action="store_true",
+                      help="fail2ban 設定 "
+                           "(etc/fail2ban の jail・"
+                           "action・filter) を登録しない")
+    init.add_argument("--no-cloud-init-config",
+                      action="store_true",
+                      help="cloud-init 設定 "
+                           "(etc/cloud の cloud.cfg・"
+                           "cloud.cfg.d) を登録しない")
+    init.add_argument("--no-container-runtime-config",
+                      action="store_true",
+                      help="コンテナ実行基盤設定 "
+                           "(etc/docker・etc/containerd・"
+                           "etc/containers) を登録しない")
+    init.add_argument("--no-mail-config",
+                      action="store_true",
+                      help="メール転送・配送設定 "
+                           "(etc/aliases・etc/postfix・"
+                           "etc/dovecot) を登録しない")
+    init.add_argument("--no-web-server-config",
+                      action="store_true",
+                      help="Webサーバー設定 "
+                           "(etc/nginx・etc/apache2・"
+                           "etc/httpd・etc/caddy・"
+                           "etc/lighttpd) を登録しない")
+    init.add_argument("--no-database-config",
+                      action="store_true",
+                      help="DBサーバー設定 "
+                           "(etc/redis・etc/postgresql・"
+                           "etc/mysql・etc/mongod.conf・"
+                           "etc/elasticsearch) を"
+                           "登録しない")
+    init.add_argument("--no-directory-service-config",
+                      action="store_true",
+                      help="ディレクトリ認証設定 "
+                           "(etc/sssd・etc/krb5.conf・"
+                           "etc/ldap.conf・etc/nslcd.conf) を"
+                           "登録しない")
+    init.add_argument("--no-display-manager-config",
+                      action="store_true",
+                      help="ディスプレイマネージャー設定 "
+                           "(etc/gdm3・etc/sddm.conf・"
+                           "etc/lightdm・etc/greetd) を"
+                           "登録しない")
+    init.add_argument("--no-file-sharing-config",
+                      action="store_true",
+                      help="ファイル共有設定 "
+                           "(etc/exports・etc/samba・"
+                           "etc/vsftpd.conf・etc/proftpd) を"
+                           "登録しない")
+    init.add_argument("--no-proxy-config",
+                      action="store_true",
+                      help="プロキシ設定 "
+                           "(etc/squid・etc/haproxy・"
+                           "etc/privoxy・etc/tinyproxy) を"
+                           "登録しない")
+    init.add_argument("--no-dns-server-config",
+                      action="store_true",
+                      help="DNSサーバー設定 "
+                           "(etc/bind・etc/unbound・"
+                           "etc/dnsmasq・etc/powerdns) を"
+                           "登録しない")
+    init.add_argument("--no-dhcp-server-config",
+                      action="store_true",
+                      help="DHCPサーバー設定 "
+                           "(etc/dhcp・etc/kea) を"
+                           "登録しない")
+    init.add_argument("--no-time-sync-config",
+                      action="store_true",
+                      help="時刻同期設定 "
+                           "(etc/chrony・etc/ntp.conf・etc/systemd/timesyncd.conf) を"
+                           "登録しない")
+    init.add_argument("--no-backup-config",
+                      action="store_true",
+                      help="バックアップ設定 "
+                           "(etc/borgmatic・etc/rclone.conf・etc/rsnapshot.conf) を"
+                           "登録しない")
+    init.add_argument("--no-monitoring-config",
+                      action="store_true",
+                      help="監視設定 "
+                           "(etc/snmp・etc/zabbix・etc/telegraf) を"
+                           "登録しない")
+    init.add_argument("--no-message-broker-config",
+                      action="store_true",
+                      help="メッセージ基盤設定 "
+                           "(etc/mosquitto・etc/rabbitmq・"
+                           "etc/kafka) を"
+                           "登録しない")
+    init.add_argument("--no-ci-runner-config",
+                      action="store_true",
+                      help="CIランナー設定 "
+                           "(etc/gitlab-runner・"
+                           "etc/buildkite-agent・"
+                           "etc/circleci-runner) を"
+                           "登録しない")
+    init.add_argument("--no-mac-policy-config",
+                      action="store_true",
+                      help="強制アクセス制御設定 "
+                           "(etc/apparmor.d・etc/selinux) を"
+                           "登録しない")
+    init.add_argument("--no-package-signing-keys",
+                      action="store_true",
+                      help="パッケージ署名鍵 "
+                           "(etc/apt/trusted.gpg.d・"
+                           "etc/apt/keyrings・"
+                           "etc/pki/rpm-gpg) を"
+                           "登録しない")
+    init.add_argument("--no-account-defaults",
+                      action="store_true",
+                      help="アカウント作成時の既定値 "
+                           "(etc/login.defs・"
+                           "etc/default/useradd・"
+                           "etc/adduser.conf・etc/skel) を"
+                           "登録しない")
+    init.add_argument("--no-mount-config",
+                      action="store_true",
+                      help="起動時マウント設定 "
+                           "(etc/fstab・etc/crypttab) を"
+                           "登録しない")
+    init.add_argument("--no-openssl-config",
+                      action="store_true",
+                      help="OpenSSL設定 "
+                           "(etc/ssl/openssl.cnf 等) を"
+                           "登録しない")
+    init.add_argument("--no-gnupg-config",
+                      action="store_true",
+                      help="GnuPG設定 "
+                           "(~/.gnupg/*.conf・"
+                           "etc/gnupg/*.conf 等) を"
+                           "登録しない")
+    init.add_argument("--no-ssh-host-trust",
+                      action="store_true",
+                      help="SSHホスト信頼 "
+                           "(~/.ssh/known_hosts・"
+                           "etc/ssh/ssh_known_hosts 等) を"
+                           "登録しない")
+    init.add_argument("--no-http-client-config",
+                      action="store_true",
+                      help="HTTPクライアント設定 "
+                           "(~/.curlrc・~/.wgetrc・"
+                           "etc/wgetrc) を登録しない")
+    init.add_argument("--no-browser-extensions",
+                      action="store_true",
+                      help="ブラウザ拡張機能 "
+                           "(Chromium系・Firefox の"
+                           "プロファイル配下) を登録しない")
+    init.add_argument("--no-ide-extensions",
+                      action="store_true",
+                      help="IDE拡張機能 "
+                           "(VS Code系・JetBrains系の"
+                           "拡張機能置き場) を登録しない")
+    init.add_argument("--no-mcp-servers",
+                      action="store_true",
+                      help="MCPサーバー設定 "
+                           "(Claude・Cursor・Codex等の"
+                           "AIツール設定ファイル) を"
+                           "登録しない")
+    init.add_argument("--no-agent-hooks",
+                      action="store_true",
+                      help="AIエージェントhooks設定 "
+                           "(Claude Code・Gemini CLI・"
+                           "Cursor の設定ファイル) を"
+                           "登録しない")
+    init.add_argument("--no-agent-permissions",
+                      action="store_true",
+                      help="AIエージェント権限設定 "
+                           "(Claude Code・Codex・Gemini CLI・"
+                           "Cursor・OpenCode の設定ファイル) を"
+                           "登録しない")
+    init.add_argument("--no-agent-instructions",
+                      action="store_true",
+                      help="AIエージェント指示・スキル "
+                           "(Claude Code・Codex・Gemini CLI・"
+                           "Cursor・OpenCode の指示ファイルと"
+                           "スキル置き場) を登録しない")
+    init.add_argument("--no-dev-autoexec",
+                      action="store_true",
+                      help="開発ツール自動実行設定 "
+                           "(direnv・mise・VS Code/Cursor の"
+                           "ユーザータスク・git テンプレート "
+                           "hooks) を登録しない")
+    init.add_argument("--no-kubeconfig-trust",
+                      action="store_true",
+                      help="kubeconfig 接続先 "
+                           "(~/.kube/config の server・"
+                           "proxy-url・CA・TLS 検証) を"
+                           "登録しない")
+    init.add_argument("--no-helm-repos",
+                      action="store_true",
+                      help="Helm リポジトリ "
+                           "(repositories.yaml の url・"
+                           "CA・TLS 検証) を"
+                           "登録しない")
+    init.add_argument("--no-terraform-config",
+                      action="store_true",
+                      help="Terraform CLI 設定 "
+                           "(~/.terraformrc の provider "
+                           "ミラー・dev_overrides・資格情報"
+                           "ヘルパー) を登録しない")
+    init.add_argument("--no-ansible-config",
+                      action="store_true",
+                      help="Ansible 設定 "
+                           "(~/.ansible.cfg の roles_path・"
+                           "プラグイン置き場・"
+                           "vault_password_file) を"
+                           "登録しない")
+    init.add_argument("--no-vagrant-config",
+                      action="store_true",
+                      help="Vagrant 設定 "
+                           "(~/.vagrant.d/Vagrantfile・"
+                           "plugins.json のプラグインと"
+                           "取得先) を登録しない")
+    init.add_argument("--no-packer-plugins",
+                      action="store_true",
+                      help="Packer プラグイン "
+                           "(~/.config/packer/plugins 等の"
+                           "実行ファイル) を登録しない")
+    init.add_argument("--upgrade", action="store_true",
+                      help="既存ベースラインへ不足している入口"
+                           " (永続化・供給網) の登録だけを足す。"
+                           "既存の登録は変えない。現在の状態を"
+                           "既知として承認する操作")
+    init.add_argument("--dry-run", action="store_true",
+                      help="--upgrade で追加される件数だけを出し、"
+                           "書き込まない")
 
     check = sub.add_parser(
         "check", help="ログを集計して判定し、台帳へ記録する")
@@ -2195,6 +5500,10 @@ def build_parser() -> argparse.ArgumentParser:
                             "(取得先の指定が無ければ既定)")
     check.add_argument("--since", default="24 hours ago",
                        help="journal の対象期間")
+    check.add_argument("--windows-event-log", action="store_true",
+                       help="Windows単体でローカルの "
+                            "OpenSSH/Operational イベントログを"
+                            "読む (読み取りのみ)")
     check.add_argument("--windows-ssh", default="",
                        help="Windows機のSSH対象 (例: user@100.x.x.x)")
     check.add_argument("--ssh-known-hosts", default="")
@@ -2218,6 +5527,12 @@ def build_parser() -> argparse.ArgumentParser:
                                "(取得先の指定が無ければ既定。"
                                "設定に windows_hosts があれば"
                                "そちらだけ読む形になる)")
+    schedule.add_argument("--windows-event-log",
+                          action="store_true",
+                          help="Windows単体でローカルの "
+                               "OpenSSH/Operational "
+                               "イベントログを読む形の下書き "
+                               "(check と同じ)")
     schedule.add_argument("--since", default="",
                           help="journal の対象期間 (既定は間隔より"
                                "少し長く取る)")
@@ -2227,6 +5542,27 @@ def build_parser() -> argparse.ArgumentParser:
     schedule.add_argument(
         "--executable", default="~/.orina-venv/bin/orina",
         help="orina の絶対パス (既定は venv の orina)")
+    schedule.add_argument("--patrol", action="store_true",
+                          help="check に加え patrol (待ち受け・更新・"
+                               "秘密権限等の読み取り巡回) の定期実行"
+                               "下書きも出す。設置はしない")
+    schedule.add_argument("--patrol-tailnet", action="store_true",
+                          help="patrol 下書きへ --tailnet も入れる "
+                               "(--patrol と一緒。初回実行で現構成が"
+                               "ベースラインになる受け入れを含むため"
+                               "明示指定時だけ)")
+    schedule.add_argument("--patrol-secret-path", action="append",
+                          default=[], metavar="PATH",
+                          help="patrol 下書きへ入れる秘密情報ファイル "
+                               "(権限のみ点検、複数可。--patrol と一緒)")
+    schedule.add_argument("--patrol-restore-record", default="",
+                          metavar="PATH",
+                          help="patrol 下書きへ入れる復元テスト記録 "
+                               "(--patrol と一緒)")
+    schedule.add_argument("--patrol-revocation-inventory", default="",
+                          metavar="PATH",
+                          help="patrol 下書きへ入れる失効先"
+                               "インベントリ (--patrol と一緒)")
     schedule.add_argument("--lang", choices=orina_notify.LANGUAGES,
                           default="ja", help="表示言語 (既定ja)")
     schedule.add_argument("--json", action="store_true",
@@ -2282,6 +5618,18 @@ def build_parser() -> argparse.ArgumentParser:
                         default=[], metavar="PATH",
                         help="権限も点検する秘密情報ファイル"
                              " (中身は開かない。複数指定可)")
+    patrol.add_argument("--authorized-keys", action="append",
+                        default=[], metavar="PATH",
+                        help="登録済み指紋と突き合わせる "
+                             "authorized_keys (複数指定可。"
+                             "未指定なら ~/.ssh/authorized_keys "
+                             "と authorized_keys2)")
+    patrol.add_argument("--user-unit-dir", action="append",
+                        default=[], metavar="PATH",
+                        help="登録済みと突き合わせる systemd user "
+                             "ユニットの置き場 (複数指定可。未指定"
+                             "なら ~/.config/systemd/user と "
+                             "~/.local/share/systemd/user)")
     patrol.add_argument("--no-secret-check", action="store_true",
                         help="秘密情報ファイルの権限点検をしない")
     patrol.add_argument("--restore-record", default="",
@@ -2298,14 +5646,15 @@ def build_parser() -> argparse.ArgumentParser:
     drill = sub.add_parser(
         "drill",
         help="合成攻撃シナリオで検知率と誤報率を測る。"
-             "実ログ・台帳には触れない")
+             "実ログには触れず、台帳は検証のみで書き換えない")
     drill.add_argument("--json", action="store_true",
                        help="結果をJSONで出す")
 
     incident = sub.add_parser(
         "incident-drill",
         help="合成トレースで事故対応プレイブックの網羅と順序を測る。"
-             "実ログ・台帳には触れず、対処も実行しない")
+             "実ログには触れず、台帳は検証のみで書き換えず、"
+             "対処も実行しない")
     incident.add_argument("--lang",
                           choices=orina_incident_drill.LANGUAGES,
                           default="ja",
@@ -2436,7 +5785,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     notify = sub.add_parser(
         "notify-draft",
-        help="未反応のboundary/denyから通知の下書きを作り、"
+        help="未反応のboundary/deny/unknownから通知の下書きを作り、"
              "Discord/LINE経路ごとの送れる形かどうかも併記する。"
              "送信はしない")
     notify.add_argument("--limit", type=int,
@@ -2608,6 +5957,28 @@ def main(argv=None, out=None, err=None) -> int:
             err.write(f"{exc}\n")
             return 2
         ledger_path = _paths(args, config)[0]
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもその正常さで誤報率を確定表示せず、
+        # 設定を引き継いだ verify を先に出す
+        # (weekly-summary と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no metrics "
+                    "are shown. Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため指標を"
+                    f"出さない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         # 鮮度切れの読み直し案内は、明示した置き場を引き継ぐ
         # patrol 1コマンドだけにする (別の台帳を読み直さない)
         reread_prefix = ["orina"]
@@ -2621,7 +5992,11 @@ def main(argv=None, out=None, err=None) -> int:
                 drill=None if args.no_drill
                 else orina_drill.run_drill(),
                 reread_command=shlex.join(
-                    reread_prefix + ["patrol"]))
+                    reread_prefix + ["patrol"]),
+                draft_command=shlex.join(
+                    reread_prefix + ["notify-draft"]),
+                react_command=shlex.join(
+                    reread_prefix + ["react"]))
         except orina_metrics.MetricsError as exc:
             err.write(f"{exc}\n")
             return 1
@@ -2635,22 +6010,66 @@ def main(argv=None, out=None, err=None) -> int:
 
     if args.command == "init-config":
         path = _config_path(args)
-        os.makedirs(os.path.dirname(os.path.abspath(path)),
-                    exist_ok=True)
+        # 台帳チェーンが切れている導入先では、設定の雛形を
+        # 作り直さない。雛形は同じ置き場の ledger.jsonl を指す
+        # ため、設定だけ消えた状態で作り直すと改変された台帳の
+        # 横で導入が再開した形になる (init / schedule-draft と
+        # 同じ fail-closed。台帳が無い新規導入は通る)。明示した
+        # 台帳があればそちら、既存設定が読めればその台帳を見る
+        if args.ledger:
+            ledger_path = args.ledger
+        elif os.path.exists(path):
+            try:
+                ledger_path = _paths(args, load_config(path))[0]
+            except ConfigError:
+                ledger_path = os.path.join(
+                    os.path.dirname(os.path.abspath(path)),
+                    "ledger.jsonl")
+        else:
+            ledger_path = os.path.join(
+                os.path.dirname(os.path.abspath(path)),
+                "ledger.jsonl")
+        if not ledger.verify(ledger_path)["ok"]:
+            verify_command = shlex.join(
+                ["orina", "--ledger", ledger_path, "verify"])
+            err.write(
+                "台帳チェーンが切れているため設定の雛形を作らない。"
+                f"先に verify を実行する: {verify_command}\n")
+            return 1
         try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                         0o600)
+            _write_config_template(path)
         except FileExistsError:
             err.write("設定ファイルが既にある。上書きしない\n")
             return 2
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(CONFIG_TEMPLATE, f, ensure_ascii=False, indent=2)
-            f.write("\n")
+        except OSError:
+            err.write("設定ファイルを固定できない\n")
+            return 1
         out.write(f"設定の雛形を書いた: {path}\n")
         return 0
 
     if args.command == "drill":
-        # 演習は合成データだけ。設定・台帳・置き場に触れない。
+        # 演習は合成データだけだが、設定内の ledger 指定先が
+        # 壊れている導入先では、既定台帳の正常さで演習結果を
+        # 確定として出さず、設定を引き継いだ verify を先に出す
+        # (metrics と同じ fail-closed。台帳は検証のみで
+        # 書き換えず、設定が無い新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため演習結果を"
+                f"出さない。先に verify を実行する: {verify_command}\n")
+            return 1
         result = orina_drill.run_drill()
         if args.json:
             out.write(json.dumps(result, ensure_ascii=False,
@@ -2660,9 +6079,30 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "incident-drill":
-        # 演習は合成トレースだけ。設定・台帳・置き場に触れない。
-        # JSON は summary と同じ場面別集計だけを出し、シナリオ名・
-        # 個別トレースは含めず synthetic / executed を明示する。
+        # 演習は合成トレースだけだが、設定内の ledger 指定先が
+        # 壊れている導入先では、既定台帳の正常さで演習結果を
+        # 確定として出さず、設定を引き継いだ verify を先に出す
+        # (drill と同じ fail-closed。台帳は検証のみで書き換えず、
+        # 設定が無い新規導入は通る)。JSON は summary と同じ
+        # 場面別集計だけを出し、シナリオ名・個別トレースは
+        # 含めず synthetic / executed を明示する。
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため演習結果を"
+                f"出さない。先に verify を実行する: {verify_command}\n")
+            return 1
         if args.json:
             out.write(json.dumps(orina_incident_drill.summary(),
                                  ensure_ascii=False, indent=2) + "\n")
@@ -2672,7 +6112,28 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "revocation-template":
-        # 雛形は分類だけ。設定・台帳・置き場に触れない。
+        # 雛形は分類だけだが、設定内の ledger 指定先が壊れている
+        # 導入先では、既定台帳の正常さで雛形を作らず、設定を
+        # 引き継いだ verify を先に出す (incident-drill と同じ
+        # fail-closed。台帳は検証のみで書き換えず、設定が無い
+        # 新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため雛形を作らない。"
+                f"先に verify を実行する: {verify_command}\n")
+            return 1
         if args.out:
             try:
                 orina_revocation.write_template(args.out)
@@ -2700,6 +6161,28 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "revocation-check":
+        # 設定内の ledger 指定先が壊れている導入先では、既定台帳の
+        # 正常さで失効チェックリストを確定として出さず、設定を
+        # 引き継いだ verify を先に出す (revocation-template と同じ
+        # fail-closed。台帳は検証のみで書き換えず、設定が無い
+        # 新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため失効チェックリストを"
+                f"出さない。先に verify を実行する: {verify_command}\n")
+            return 1
         try:
             inventory = orina_revocation.load(args.file)
         except orina_revocation.InventoryError as exc:
@@ -2719,7 +6202,29 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "restore-record-template":
-        # 雛形は分類だけ。設定・台帳・置き場に触れない。
+        # 雛形は分類だけだが、設定内の ledger 指定先が壊れている
+        # 導入先では、既定台帳の正常さで雛形を作らず、設定を
+        # 引き継いだ verify を先に出す (restore-record-check と
+        # 同じ fail-closed。台帳は検証のみで書き換えず、設定が
+        # 無い新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため復元テスト記録の"
+                f"雛形を作らない。先に verify を実行する: "
+                f"{verify_command}\n")
+            return 1
         if args.out:
             try:
                 orina_restore_record.write_template(args.out)
@@ -2739,6 +6244,35 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "restore-record-check":
+        # 設定内の ledger 指定先が壊れている導入先では、既定台帳の
+        # 正常さで復元記録の集計を確定として出さず、設定を
+        # 引き継いだ verify を先に出す (revocation-check と同じ
+        # fail-closed。台帳は検証のみで書き換えず、設定が無い
+        # 新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no "
+                    "restore-record summary is shown. Run verify "
+                    f"first: {verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため復元記録の集計を"
+                    f"出さない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         try:
             record = orina_restore_record.load(args.file)
         except orina_restore_record.RecordError as exc:
@@ -2758,7 +6292,36 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "restore-test-plan":
-        # 計画のみ。復元・上書き・削除は実行しない。
+        # 計画のみ。復元・上書き・削除は実行しない。設定内の
+        # ledger 指定先が壊れている導入先では、既定台帳の
+        # 正常さで復旧テストの承認提示へ進まず、設定を
+        # 引き継いだ verify を先に出す (restore-record-check と
+        # 同じ fail-closed。台帳は検証のみで書き換えず、設定が
+        # 無い新規導入は通る)
+        try:
+            config = _load_config(args)
+        except ConfigError as exc:
+            err.write(f"{exc}\n")
+            return 2
+        ledger_path = _paths(args, config)[0]
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no "
+                    "restore-test approval is shown. Run verify "
+                    f"first: {verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため復旧テストの"
+                    "承認提示へ進まない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         if args.json:
             out.write(json.dumps(
                 orina_restore_record.run_plan(args.category, args.lang),
@@ -2769,7 +6332,35 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "partner-kit-template":
-        # 雛形は分類だけ。設定・台帳・置き場に触れない。
+        # 雛形は分類だけ。ただし台帳チェーンが切れている
+        # 導入先では、既定台帳の正常さで雛形を作らず verify
+        # を先に出す (partner-kit-check と同じ fail-closed。
+        # 台帳が無い新規導入は通る。設定が読めず台帳の置き場
+        # が不明なときは、明示した台帳か既定の台帳が壊れて
+        # いる場合だけここで止め、それ以外は設定側のエラー
+        # へ落とす)
+        config_error = None
+        try:
+            ledger_path = _paths(args, _load_config(args))[0]
+        except ConfigError as exc:
+            config_error = exc
+            ledger_path = args.ledger or os.path.join(
+                _home(), "ledger.jsonl")
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため partner-kit "
+                "の雛形を作らない。先に verify を実行する: "
+                f"{verify_command}\n")
+            return 1
+        if config_error is not None:
+            err.write(f"{config_error}\n")
+            return 2
         if args.out:
             try:
                 orina_partner_kit.write_template(args.out)
@@ -2808,6 +6399,40 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "partner-kit-check":
+        # 台帳チェーンが切れている導入先では、転記済みの反応
+        # 集計 (誤報率・通過条件) を確定として出さず verify を
+        # 先に出す (schedule-draft と同じ fail-closed。台帳が
+        # 無い新規導入は通る。設定が読めず台帳の置き場が不明な
+        # ときは、明示した台帳か既定の台帳が壊れている場合だけ
+        # ここで止め、それ以外は設定側のエラーへ落とす)
+        config_error = None
+        try:
+            ledger_path = _paths(args, _load_config(args))[0]
+        except ConfigError as exc:
+            config_error = exc
+            ledger_path = args.ledger or os.path.join(
+                _home(), "ledger.jsonl")
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if getattr(args, "lang", "ja") == "en":
+                err.write(
+                    "The ledger chain is broken, so no "
+                    "partner-kit summary is shown. Run verify "
+                    f"first: {verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため partner-kit "
+                    "の集計を出さない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
+        if config_error is not None:
+            err.write(f"{config_error}\n")
+            return 2
         try:
             kit = orina_partner_kit.load(
                 args.file, as_of=args.as_of or None)
@@ -2830,6 +6455,34 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "partner-kit-transcribe":
+        # 台帳チェーンが切れている導入先では、weekly 集計を
+        # 転記ファイルへ書き出さず verify を先に出す
+        # (partner-kit-check と同じ fail-closed。台帳が無い
+        # 新規導入は通る。設定が読めず台帳の置き場が不明な
+        # ときは、明示した台帳か既定の台帳が壊れている場合
+        # だけここで止め、それ以外は設定側のエラーへ落とす)
+        config_error = None
+        try:
+            ledger_path = _paths(args, _load_config(args))[0]
+        except ConfigError as exc:
+            config_error = exc
+            ledger_path = args.ledger or os.path.join(
+                _home(), "ledger.jsonl")
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため partner-kit "
+                "へ転記しない。先に verify を実行する: "
+                f"{verify_command}\n")
+            return 1
+        if config_error is not None:
+            err.write(f"{config_error}\n")
+            return 2
         # 転記は置換。元の記録は書き換えず、新しいファイルへ
         # 0600・上書き禁止で書く。送信はしない。
         try:
@@ -2850,7 +6503,41 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "partner-kit-reminders":
-        # 下書きのみ。連絡先は持たず、送信は承認後。
+        # 下書きのみ。連絡先は持たず、送信は承認後。台帳
+        # チェーンが切れている導入先では、既定台帳の正常さで
+        # 確認リマインド下書きを作らず verify を先に出す
+        # (partner-kit-check と同じ fail-closed。台帳が無い
+        # 新規導入は通る。設定が読めず台帳の置き場が不明な
+        # ときは、明示した台帳か既定の台帳が壊れている場合
+        # だけここで止め、それ以外は設定側のエラーへ落とす)
+        config_error = None
+        try:
+            ledger_path = _paths(args, _load_config(args))[0]
+        except ConfigError as exc:
+            config_error = exc
+            ledger_path = args.ledger or os.path.join(
+                _home(), "ledger.jsonl")
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if getattr(args, "lang", "ja") == "en":
+                err.write(
+                    "The ledger chain is broken, so no "
+                    "reminder draft is made. Run verify "
+                    f"first: {verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため確認"
+                    "リマインドの下書きを作らない。先に "
+                    f"verify を実行する: {verify_command}\n")
+            return 1
+        if config_error is not None:
+            err.write(f"{config_error}\n")
+            return 2
         try:
             kit = orina_partner_kit.load(args.file)
             result = orina_partner_kit.reminder_drafts(
@@ -2887,6 +6574,28 @@ def main(argv=None, out=None, err=None) -> int:
         return 1
 
     if args.command == "notify-draft":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳の正常さで下書き・初回送信承認提示を作らず、
+        # 設定を引き継いだ verify を先に出す
+        # (notify-check と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no draft "
+                    "is made. Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため下書きを"
+                    f"作らない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         try:
             payload = orina_notify.draft_from_ledger(
                 ledger_path, limit=args.limit,
@@ -2915,8 +6624,13 @@ def main(argv=None, out=None, err=None) -> int:
             maintenance_only
         payload["delivery"]["approved_send_reaction_code"] = \
             bool(payload["draft"] and payload["pending"])
+        # 再通知予定は未反応集合 (boundary / deny / 判定不明) が
+        # 上限まで送り切っていないときだけ。打ち切り後は集合が
+        # 変わるまで再通知は来ないため予定ありとは言わない
         payload["delivery"]["approved_send_renotify_scheduled"] = \
-            bool(payload["draft"] and payload["pending"])
+            bool(payload["draft"] and payload["pending"]
+                 and not (payload.get("renotify") or {}).get(
+                     "exhausted"))
         # ready が2経路あるときは、初回送信をどちらか1経路
         # だけに絞る提示を添える (両経路への同時送信は初回に
         # 含めず、実送信は承認後)
@@ -2945,6 +6659,11 @@ def main(argv=None, out=None, err=None) -> int:
         # (notify-check / doctor と同じ形。実送信は承認後)
         payload["waiting_for_boundary"] = \
             _notify_draft_waiting(args, payload)
+        # 明示した置き場では本文の素の react が既定台帳を見て
+        # 止まるため、ローカル表示・JSON にだけ置き場つきの
+        # react を併記する (下書き本文と digest は変えない)
+        payload["local_react_commands"] = \
+            _notify_draft_local_react(args, payload)
         if args.json:
             out.write(json.dumps(payload, ensure_ascii=False,
                                  indent=2) + "\n")
@@ -2971,11 +6690,36 @@ def main(argv=None, out=None, err=None) -> int:
                 args, payload))
             out.write(_render_notify_draft_setup_check(
                 args, payload))
+            out.write(_render_notify_draft_local_react(
+                args, payload))
             out.write(_render_notify_draft_waiting(
                 args, payload))
         return 0
 
     if args.command == "notify-send":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳の未反応で送信・送信承認提示へ進まず、設定を
+        # 引き継いだ verify を先に出す
+        # (notify-draft と同じ fail-closed。送信はしない)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so nothing "
+                    "was sent and no send approval is shown. "
+                    "Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため送信せず、"
+                    "送信承認も提示しない。先に verify を"
+                    f"実行する: {verify_command}\n")
+            return 1
         # 1回の送信は --channel の1経路だけ。確認なし表示と
         # 送信結果で、送る/送った経路ともう一方へ送らない
         # ことを明示し、両方へ届いたと誤解させない
@@ -3119,10 +6863,14 @@ def main(argv=None, out=None, err=None) -> int:
             action="external_send", scope=fingerprint,
             target=target, payload_text=payload["draft"])
         try:
-            approver = "local:" + getpass.getuser().strip()
+            # root / agent 等、予約名と重なる OS 利用者名でも
+            # 本人の --confirm-send が自己承認として止まらない
+            # 形へ寄せる (identity.local_account_name)
+            approver = identity.local_account_name(
+                getpass.getuser())
         except Exception:
             approver = ""
-        if len(approver) <= len("local:") or len(approver) > 64:
+        if not approver or len(approver) > 64:
             err.write(
                 "承認者 (ローカル利用者) を特定できないため"
                 "送信していない\n")
@@ -3131,6 +6879,12 @@ def main(argv=None, out=None, err=None) -> int:
             os.path.dirname(os.path.abspath(ledger_path)),
             "approval_cards.json"))
         try:
+            # request は同じ本文・経路・送信先への承認済み未消費
+            # カードがあれば新カードを重ねずそれを返す。deny 化で
+            # 送れなかった承認を boundary 復帰後の再送で消費し、
+            # 古い承認を未消費のまま残さない。ただし draft_sha256
+            # を証拠に持たない既存承認は notify-send の承認として
+            # 使わず、新カードも重ねずに止める
             card = cards.request(
                 op,
                 summary=(f"{label}へ未反応{payload['pending']}件の"
@@ -3138,6 +6892,12 @@ def main(argv=None, out=None, err=None) -> int:
                 reason=reason, requested_by="orina",
                 evidence=[payload["draft_sha256"]],
                 ttl_seconds=3600)
+            if card.status == "approved" and payload["draft_sha256"] \
+                    not in card.evidence:
+                err.write(
+                    "同じ送信への承認済みカードがあるが "
+                    "draft_sha256 の証拠が無いため送信していない\n")
+                return 2
             if card.status == "pending":
                 card = cards.approve(
                     card.id, approver=approver,
@@ -3213,6 +6973,28 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "weekly-summary":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもその正常さで誤報率を確定表示せず、
+        # 設定を引き継いだ verify を先に出す
+        # (export-csv と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no weekly "
+                    "summary is shown. Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため週次サマリを"
+                    f"出さない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         try:
             payload = orina_weekly.summary_from_ledger(
                 ledger_path, days=args.days,
@@ -3237,6 +7019,21 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "export-csv":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもその観測を正常な集計として出さず、
+        # 設定を引き継いだ verify を先に出す
+        # (partner-kit-check と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが壊れているため書き出さない。"
+                f"先に verify を実行する: {verify_command}\n")
+            return 1
         try:
             text, count = orina_export.export_from_ledger(ledger_path)
         except orina_export.ExportError as exc:
@@ -3255,6 +7052,28 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "dashboard":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもその正常さで誤報率入りの HTML を作らず、
+        # 設定を引き継いだ verify を先に出す
+        # (metrics と同じ fail-closed。--out も作らない)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if args.lang == "en":
+                err.write(
+                    "The ledger chain is broken, so no dashboard "
+                    "is made. Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているためダッシュボードを"
+                    f"作らない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         try:
             payload, page = orina_dashboard.dashboard_from_ledger(
                 ledger_path, days=args.days, lang=args.lang,
@@ -3280,16 +7099,44 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "report":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもその正常さで誤報率を確定表示せず、
+        # 設定を引き継いだ verify を先に出す
+        # (dashboard と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            if getattr(args, "lang", "ja") == "en":
+                err.write(
+                    "The ledger chain is broken, so no report "
+                    "is shown. Run verify first: "
+                    f"{verify_command}\n")
+            else:
+                err.write(
+                    "台帳チェーンが切れているため集計を"
+                    f"出さない。先に verify を実行する: "
+                    f"{verify_command}\n")
+            return 1
         payload = guardian.report(ledger_path)
+        if not payload["chain_ok"]:
+            err.write("台帳チェーンが切れているため集計を出さない\n")
+            return 1
         rate = payload["false_positive_rate"]
         out.write(
-            f"観測 {payload['observations']} 件 / "
-            f"boundary {payload['boundary']} 件 / "
+            f"観測 {payload['observations']} 件 "
+            f"(allow {payload['allow']} / "
+            f"boundary {payload['boundary']} / "
+            f"deny {payload['deny']} / "
+            f"unknown {payload.get('unknown', 0)}) / "
             f"反応あり {payload['reacted']} 件 / "
             f"誤報 (ok) {payload['false_positives']} 件\n")
         if rate is None:
             out.write("誤報率: 標本不足のため非表示 "
-                      f"(反応{feedback.MIN_RATE_SAMPLE}件未満)\n")
+                      f"(反応{guardian.MIN_RATE_SAMPLE}件未満)\n")
         else:
             out.write(f"誤報率: {rate:.3f}\n")
         kinds = payload.get("fix_kinds") or {}
@@ -3302,9 +7149,20 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "react":
+        # 設定内の ledger 指定先が壊れている導入先では、既定
+        # 台帳が正常でもそちらへ反応を記録せず、設定を
+        # 引き継いだ verify を先に出す (report と同じ)
         ok, rows, _reason = ledger.verified_rows(ledger_path)
         if not ok:
-            err.write("台帳チェーンが切れているため記録しない\n")
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため記録しない。"
+                f"先に verify を実行する: {verify_command}\n")
             return 1
         try:
             task_id = orina_notify.resolve_react_code(
@@ -3344,6 +7202,23 @@ def main(argv=None, out=None, err=None) -> int:
         return 0
 
     if args.command == "patrol":
+        # 台帳チェーンが切れている導入先では、巡回を始める前に
+        # 止める。追記側でも止まるが、ValueError として
+        # Windows機の指定不正と誤表示せず、巡回記録も進めない。
+        # 設定内の ledger 指定先が壊れている場合も、既定台帳が
+        # 正常でもそちらへ所見を追記せず、設定を引き継いだ
+        # verify を先に出す (check と同じ fail-closed)
+        if not ledger.verify(ledger_path)["ok"]:
+            prefix = ["orina"]
+            for flag in ("config", "ledger"):
+                value = getattr(args, flag, "")
+                if value:
+                    prefix += [f"--{flag}", value]
+            verify_command = shlex.join(prefix + ["verify"])
+            err.write(
+                "台帳チェーンが切れているため記録しない。"
+                f"先に verify を実行する: {verify_command}\n")
+            return 1
         try:
             payload = orina_patrol.patrol(
                 ledger_path=ledger_path, baseline_path=baseline_path,
@@ -3357,6 +7232,8 @@ def main(argv=None, out=None, err=None) -> int:
                     if args.tailnet else ""),
                 accept_tailnet_changes=args.accept_tailnet_changes,
                 secret_paths=tuple(args.secret_path),
+                authorized_keys_paths=tuple(args.authorized_keys),
+                user_unit_dirs=tuple(args.user_unit_dir),
                 check_secrets=not args.no_secret_check,
                 restore_record_path=args.restore_record,
                 revocation_inventory_path=args.revocation_inventory)
@@ -3424,13 +7301,31 @@ def main(argv=None, out=None, err=None) -> int:
             return 2
     # 取得先の指定が無ければ init と同じく journal を既定にする。
     # windows_hosts 設定済みの定期実行は従来どおり対象機だけ読む
-    use_journal = args.journal or (not args.log and not hosts)
+    use_journal = args.journal or (
+        not args.log and not hosts
+        and not getattr(args, "windows_event_log", False))
     try:
         off_hours = tuple(
             int(h) for h in args.off_hours.split(",") if h.strip())
     except ValueError:
         err.write("--off-hours は 0-23 のカンマ区切り\n")
         return 2
+    # 台帳チェーンが切れている導入先では、観測を集める前に
+    # 止める。追記側でも止まるが、例外で落とさず、状態も
+    # 進めない。設定内の ledger 指定先が壊れている場合も、
+    # 既定台帳が正常でもそちらへ追記せず、設定を引き継いだ
+    # verify を先に出す (react と同じ fail-closed)
+    if not ledger.verify(ledger_path)["ok"]:
+        prefix = ["orina"]
+        for flag in ("config", "ledger"):
+            value = getattr(args, flag, "")
+            if value:
+                prefix += [f"--{flag}", value]
+        verify_command = shlex.join(prefix + ["verify"])
+        err.write(
+            "台帳チェーンが切れているため記録しない。"
+            f"先に verify を実行する: {verify_command}\n")
+        return 1
     try:
         events = guardian.collect_files(args.log)
     except (OSError, ValueError) as exc:
@@ -3438,13 +7333,25 @@ def main(argv=None, out=None, err=None) -> int:
                   f"({type(exc).__name__})。ファイルの場所と"
                   "読み取り権限を確認する\n")
         return 1
+    if getattr(args, "windows_event_log", False):
+        try:
+            events += guardian.collect_windows_event_log()
+        except (OSError, ValueError) as exc:
+            err.write("Windowsイベントログ "
+                      "(OpenSSH/Operational) が読めない "
+                      f"({type(exc).__name__})。Windows上で"
+                      "実行しているか、OpenSSH Server の"
+                      "イベントログが有効か確認する\n")
+            return 1
     if use_journal:
         try:
             events += guardian.collect_journal(args.since)
         except (OSError, ValueError) as exc:
             err.write("journald の sshd ログが読めない "
                       f"({type(exc).__name__})。"
-                      "orina check --log <認証ログ> で渡す\n")
+                      "orina check --log <認証ログ> で渡す"
+                      " (Windows単体なら "
+                      "--windows-event-log)\n")
             return 1
     # 1台が落ちていても他の機体の取り込みは続ける。停止中が
     # 想定内 (expected_offline) の機体は静かに飛ばし、それ以外

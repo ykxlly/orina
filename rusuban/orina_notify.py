@@ -1,6 +1,6 @@
 """Orina の Discord 通知の下書き生成。
 
-台帳に残った未反応の boundary / deny 観測 (guardian の SSH 集計と
+台帳に残った未反応の boundary / deny / unknown 観測 (guardian の SSH 集計と
 巡回所見) から、Discord へ貼れる短い通知文の下書きだけを作る。
 送信はしない。ネットワークにも触れない。送信は本人の承認後に
 別の経路で行う。
@@ -63,12 +63,15 @@ DEFAULT_LIMIT = 10
 MAX_LIMIT = 50
 LANGUAGES = ("ja", "en")
 # 通知からそのまま打てる反応コード。task_id (uuid hex 32字) の
-# 先頭8字で、react 側は台帳内の boundary / deny 観測へ一意に
+# 先頭8字で、react 側は台帳内の boundary / deny / 判定不明観測へ一意に
 # 解決できるときだけ受け付ける (曖昧・未知は記録しない)。
 REACT_CODE_LEN = 8
 REACT_CODE_MIN = 4
 # 反応ゼロのまま同じ未反応集合を再通知する間隔と打ち切り。
 # 初回＋再通知2回までで、集合が変われば (新規・反応) 別通知。
+# 次回時刻には台帳の時計ずれ許容を足す: 送信時に端末時計が
+# 許容範囲内で遅れていて後で補正されても、実時間の間隔より
+# 早く再通知が開かない (遅れが許容を超える場合は保証しない)。
 RENOTIFY_INTERVAL_HOURS = 24
 MAX_NOTIFICATIONS = 3
 
@@ -98,10 +101,700 @@ _PATROL_RULES_EN = {
         "a port listening beyond loopback widens the attack surface",
     "R-ORINA-SSH-PASSWORD":
         "SSH password authentication invites brute-force attempts",
+    "R-ORINA-SSH-UNKNOWN":
+        "SSH config unreadable, so password authentication "
+        "cannot be called disabled",
     "R-ORINA-LEDGER-BROKEN":
         "a broken ledger chain removes the audit basis",
     "R-ORINA-NO-BASELINE":
         "without known sources, normal logins look anomalous",
+    "R-ORINA-AUTHORIZED-KEY-NEW":
+        "an unregistered key in authorized_keys is a persistence "
+        "entry point even before it is used",
+    "R-ORINA-AUTHORIZED-KEY-UNKNOWN":
+        "authorized_keys unreadable, so an unregistered key "
+        "cannot be ruled out",
+    "R-ORINA-USER-UNIT-NEW":
+        "an unregistered or altered systemd user unit persists "
+        "without any login",
+    "R-ORINA-USER-UNIT-UNKNOWN":
+        "systemd user units unreadable, so an unregistered unit "
+        "cannot be ruled out",
+    "R-ORINA-CRONTAB-NEW":
+        "an unregistered or altered crontab line persists on a "
+        "schedule without any login",
+    "R-ORINA-CRONTAB-UNKNOWN":
+        "crontab unreadable, so an unregistered line cannot be "
+        "ruled out",
+    "R-ORINA-SHELL-RC-NEW":
+        "an unregistered or altered shell startup line runs "
+        "the next time a shell opens",
+    "R-ORINA-SHELL-RC-UNKNOWN":
+        "shell startup files unreadable, so an unregistered "
+        "line cannot be ruled out",
+    "R-ORINA-AUTOSTART-NEW":
+        "an unregistered or altered XDG autostart entry runs "
+        "at the next desktop login",
+    "R-ORINA-AUTOSTART-UNKNOWN":
+        "XDG autostart unreadable, so an unregistered entry "
+        "cannot be ruled out",
+    "R-ORINA-GIT-CONFIG-NEW":
+        "an unregistered or altered git config execution key "
+        "runs a command the next time git is used",
+    "R-ORINA-GIT-CONFIG-UNKNOWN":
+        "git config unreadable, so an unregistered execution "
+        "key cannot be ruled out",
+    "R-ORINA-ENVIRONMENT-D-NEW":
+        "an unregistered or altered dangerous environment.d "
+        "variable takes effect across the next login",
+    "R-ORINA-ENVIRONMENT-D-UNKNOWN":
+        "environment.d unreadable, so an unregistered "
+        "dangerous variable cannot be ruled out",
+    "R-ORINA-SSH-CONFIG-NEW":
+        "an unregistered or altered SSH client config "
+        "execution directive runs a command the next time "
+        "ssh is used",
+    "R-ORINA-SSH-CONFIG-UNKNOWN":
+        "SSH client config unreadable, so an unregistered "
+        "execution directive cannot be ruled out",
+    "R-ORINA-DBUS-SERVICE-NEW":
+        "an unregistered or altered D-Bus user service runs "
+        "a command when its name is called on the session bus",
+    "R-ORINA-DBUS-SERVICE-UNKNOWN":
+        "D-Bus user services unreadable, so an unregistered "
+        "service cannot be ruled out",
+    "R-ORINA-DESKTOP-ENTRY-NEW":
+        "an unregistered or altered desktop entry runs a "
+        "command from the launcher or when a file is opened",
+    "R-ORINA-DESKTOP-ENTRY-UNKNOWN":
+        "desktop entries unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-PYTHON-STARTUP-NEW":
+        "an unregistered or altered Python startup hook "
+        "(.pth import line or usercustomize.py) runs code "
+        "the next time Python starts",
+    "R-ORINA-PYTHON-STARTUP-UNKNOWN":
+        "Python startup hooks unreadable, so unregistered "
+        "startup code cannot be ruled out",
+    "R-ORINA-NATIVE-MESSAGING-NEW":
+        "an unregistered or altered browser native messaging "
+        "host definition launches a local executable when an "
+        "extension connects",
+    "R-ORINA-NATIVE-MESSAGING-UNKNOWN":
+        "native messaging host definitions unreadable, so an "
+        "unregistered definition cannot be ruled out",
+    "R-ORINA-FISH-STARTUP-NEW":
+        "an unregistered or altered fish startup line "
+        "(config.fish, conf.d, or functions) runs a command "
+        "the next time fish starts",
+    "R-ORINA-FISH-STARTUP-UNKNOWN":
+        "fish startup files unreadable, so an unregistered "
+        "line cannot be ruled out",
+    "R-ORINA-GRADLE-INIT-NEW":
+        "an unregistered or altered Gradle init script line "
+        "(~/.gradle/init.gradle or init.d) runs code the next "
+        "time Gradle runs",
+    "R-ORINA-GRADLE-INIT-UNKNOWN":
+        "Gradle init scripts unreadable, so an unregistered "
+        "line cannot be ruled out",
+    "R-ORINA-EDITOR-STARTUP-NEW":
+        "an unregistered or altered editor startup line "
+        "(.vimrc, Neovim init/plugin, or Emacs init) runs "
+        "code the next time the editor opens",
+    "R-ORINA-EDITOR-STARTUP-UNKNOWN":
+        "editor startup files unreadable, so an unregistered "
+        "line cannot be ruled out",
+    "R-ORINA-TERMINAL-STARTUP-NEW":
+        "an unregistered or altered tmux/screen startup line "
+        "(.tmux.conf or .screenrc) runs code the next time "
+        "tmux/screen opens",
+    "R-ORINA-TERMINAL-STARTUP-UNKNOWN":
+        "tmux/screen startup files unreadable, so an "
+        "unregistered line cannot be ruled out",
+    "R-ORINA-CREDENTIAL-EXEC-NEW":
+        "an unregistered or altered cloud CLI credential "
+        "exec setting (AWS credential_process, kubeconfig "
+        "exec plugin, or Docker credential helper) runs a "
+        "local command the next time the CLI is used",
+    "R-ORINA-CREDENTIAL-EXEC-UNKNOWN":
+        "cloud CLI credential exec settings unreadable, so "
+        "an unregistered setting cannot be ruled out",
+    "R-ORINA-SESSION-STARTUP-NEW":
+        "an unregistered or altered login session startup "
+        "line (.xprofile, .xinitrc, plasma-workspace, or "
+        "autostart-scripts) runs code at the next login",
+    "R-ORINA-SESSION-STARTUP-UNKNOWN":
+        "login session startup scripts unreadable, so an "
+        "unregistered line cannot be ruled out",
+    "R-ORINA-SYSTEMD-GENERATOR-NEW":
+        "an unregistered or altered systemd user generator "
+        "(user-generators or user-environment-generators) "
+        "runs code at the next login",
+    "R-ORINA-SYSTEMD-GENERATOR-UNKNOWN":
+        "systemd user generators unreadable, so an "
+        "unregistered generator cannot be ruled out",
+    "R-ORINA-PACKAGE-CONFIG-NEW":
+        "an unregistered or altered package manager source "
+        "(pip, uv, npm, Cargo, RubyGems, or conda) can pull "
+        "packages from an attacker's registry at the next "
+        "install",
+    "R-ORINA-ALT-SHELL-STARTUP-NEW":
+        "an unregistered or altered PowerShell, Nushell, "
+        "xonsh, or Elvish startup line runs code the next "
+        "time that shell starts",
+    "R-ORINA-ALT-SHELL-STARTUP-UNKNOWN":
+        "PowerShell, Nushell, xonsh, or Elvish startup "
+        "files unreadable, so an unregistered line cannot "
+        "be ruled out",
+    "R-ORINA-WINDOWS-AUTOSTART-NEW":
+        "an unregistered or altered Windows autostart entry "
+        "(registry Run/RunOnce or the Startup folder) runs "
+        "code at the next logon",
+    "R-ORINA-WINDOWS-AUTOSTART-UNKNOWN":
+        "Windows autostart entries unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-WINDOWS-TASKS-NEW":
+        "an unregistered or altered Windows scheduled task "
+        "runs code at its next trigger",
+    "R-ORINA-WINDOWS-TASKS-UNKNOWN":
+        "Windows scheduled task definitions unreadable, so "
+        "an unregistered task cannot be ruled out",
+    "R-ORINA-WINDOWS-SERVICES-NEW":
+        "an unregistered or altered Windows service runs "
+        "code with high privilege at the next boot",
+    "R-ORINA-WINDOWS-SERVICES-UNKNOWN":
+        "Windows service registrations unreadable, so an "
+        "unregistered service cannot be ruled out",
+    "R-ORINA-WINDOWS-REGISTRY-PERSISTENCE-NEW":
+        "an unregistered or altered Windows registry "
+        "persistence entry (Winlogon, IFEO Debugger, "
+        "AppInit_DLLs, Active Setup, BootExecute, or an "
+        "LSA package) runs code at the next logon or boot",
+    "R-ORINA-WINDOWS-REGISTRY-PERSISTENCE-UNKNOWN":
+        "Windows registry persistence entries unreadable, "
+        "so an unregistered entry cannot be ruled out",
+    "R-ORINA-WINDOWS-WMI-PERSISTENCE-NEW":
+        "an unregistered or altered Windows WMI event "
+        "subscription runs a command or script when its "
+        "condition fires",
+    "R-ORINA-WINDOWS-WMI-PERSISTENCE-UNKNOWN":
+        "Windows WMI event subscriptions unreadable, so an "
+        "unregistered subscription cannot be ruled out",
+    "R-ORINA-LD-PRELOAD-NEW":
+        "an unregistered or altered ld.so.preload or "
+        "ld.so.conf search-path entry injects a library "
+        "into, or redirects library resolution for, every "
+        "dynamically linked program",
+    "R-ORINA-LD-PRELOAD-UNKNOWN":
+        "ld.so.preload and ld.so.conf search paths "
+        "unreadable, so an unregistered entry cannot be "
+        "ruled out",
+    "R-ORINA-SYSTEM-CRON-NEW":
+        "an unregistered or altered system cron entry "
+        "(/etc/crontab, cron.d, anacrontab, or a periodic "
+        "cron script) runs code on a schedule, often as "
+        "root",
+    "R-ORINA-SYSTEM-CRON-UNKNOWN":
+        "system cron entries unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-SYSTEM-UNIT-NEW":
+        "an unregistered or altered system systemd unit, "
+        "enablement link, or drop-in "
+        "(/etc/systemd/system) runs code at boot or on a "
+        "schedule, often as root",
+    "R-ORINA-SYSTEM-UNIT-UNKNOWN":
+        "system systemd units unreadable, so an "
+        "unregistered unit cannot be ruled out",
+    "R-ORINA-PAM-CONFIG-NEW":
+        "an unregistered or altered PAM configuration entry "
+        "(/etc/pam.d, /etc/security) can run arbitrary "
+        "commands or bypass authentication at the next "
+        "login",
+    "R-ORINA-PAM-CONFIG-UNKNOWN":
+        "PAM configuration unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-SUDOERS-CONFIG-NEW":
+        "an unregistered or altered sudoers entry "
+        "(/etc/sudoers, /etc/sudoers.d) can silently grant "
+        "root at the next sudo",
+    "R-ORINA-SUDOERS-CONFIG-UNKNOWN":
+        "sudoers unreadable, so an unregistered entry "
+        "cannot be ruled out",
+    "R-ORINA-PRIVILEGED-ACCOUNT-NEW":
+        "an unregistered or altered privileged account "
+        "entry (/etc/passwd uid 0 or login account, "
+        "/etc/group privileged group) can silently grant "
+        "privilege at the next login",
+    "R-ORINA-PRIVILEGED-ACCOUNT-UNKNOWN":
+        "/etc/passwd and /etc/group unreadable, so an "
+        "unregistered privileged account entry cannot be "
+        "ruled out",
+    "R-ORINA-UDEV-RULE-NEW":
+        "an unregistered or altered udev rule "
+        "(/etc, /run, /usr/local/lib udev/rules.d) can "
+        "silently run commands as root at the next "
+        "device event",
+    "R-ORINA-UDEV-RULE-UNKNOWN":
+        "udev rules unreadable, so an unregistered entry "
+        "cannot be ruled out",
+    "R-ORINA-KERNEL-MODULE-CONFIG-NEW":
+        "an unregistered or altered kernel module config "
+        "(modprobe.d, modules-load.d, /etc/modules) can "
+        "silently run commands as root at module load or boot",
+    "R-ORINA-KERNEL-MODULE-CONFIG-UNKNOWN":
+        "kernel module config unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-APT-CONFIG-NEW":
+        "an unregistered or altered apt config "
+        "(/etc/apt/apt.conf, apt.conf.d) can silently run "
+        "commands as root the next time apt runs, or "
+        "redirect where updates come from",
+    "R-ORINA-APT-CONFIG-UNKNOWN":
+        "apt config unreadable, so an unregistered entry "
+        "cannot be ruled out",
+    "R-ORINA-SYSTEM-SHELL-STARTUP-NEW":
+        "an unregistered or altered system-wide shell "
+        "startup file (/etc/profile, profile.d, "
+        "bash.bashrc, zsh, fish) can silently run commands "
+        "at the next login or shell start of every user, "
+        "including root",
+    "R-ORINA-SYSTEM-SHELL-STARTUP-UNKNOWN":
+        "system-wide shell startup files unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-CA-TRUST-NEW":
+        "an unregistered local CA certificate "
+        "(/usr/local/share/ca-certificates and similar) or "
+        "an altered CA selection config can make every app "
+        "trust forged site certificates",
+    "R-ORINA-CA-TRUST-UNKNOWN":
+        "local CA trust anchors unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-NAME-RESOLUTION-NEW":
+        "an unregistered or altered name-resolution setting "
+        "(/etc/hosts, resolv.conf, nsswitch.conf, "
+        "systemd-resolved) can steer every app to forged "
+        "destinations",
+    "R-ORINA-NAME-RESOLUTION-UNKNOWN":
+        "name-resolution settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-SYSTEM-PACKAGE-REPOS-NEW":
+        "an unregistered or altered system package source "
+        "(apt sources, dnf/yum, pacman, apk) can feed "
+        "forged packages into the root install path at "
+        "the next update",
+    "R-ORINA-SYSTEM-PACKAGE-REPOS-UNKNOWN":
+        "system package sources unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-SYSTEM-GENERATORS-NEW":
+        "an unregistered or altered system systemd "
+        "generator (/etc/systemd system-generators, "
+        "system-environment-generators) runs as root at "
+        "boot and daemon-reload",
+    "R-ORINA-SYSTEM-GENERATORS-UNKNOWN":
+        "system systemd generators unreadable, so an "
+        "unregistered executable cannot be ruled out",
+    "R-ORINA-POLKIT-RULES-NEW":
+        "an unregistered or altered polkit rule "
+        "(/etc/polkit-1/rules.d, localauthority) can "
+        "waive authentication for privileged actions",
+    "R-ORINA-POLKIT-RULES-UNKNOWN":
+        "polkit rules unreadable, so an unregistered "
+        "rule cannot be ruled out",
+    "R-ORINA-NETWORK-HOOKS-NEW":
+        "an unregistered or altered network hook "
+        "(NetworkManager dispatcher, ifupdown, dhclient, "
+        "ppp) runs as root on every connection change",
+    "R-ORINA-NETWORK-HOOKS-UNKNOWN":
+        "network hooks unreadable, so an unregistered "
+        "hook cannot be ruled out",
+    "R-ORINA-LOGROTATE-CONFIG-NEW":
+        "an unregistered or altered logrotate entry "
+        "(/etc/logrotate.conf, logrotate.d) runs its "
+        "postrotate script as root at the next rotation",
+    "R-ORINA-LOGROTATE-CONFIG-UNKNOWN":
+        "logrotate configuration unreadable, so an "
+        "unregistered script cannot be ruled out",
+    "R-ORINA-SYSCTL-CONFIG-NEW":
+        "an unregistered or altered sysctl entry "
+        "(/etc/sysctl.conf, sysctl.d) can route "
+        "kernel.core_pattern or kernel.modprobe to a "
+        "program run as root",
+    "R-ORINA-SYSCTL-CONFIG-UNKNOWN":
+        "sysctl configuration unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-SYSV-INIT-NEW":
+        "an unregistered or altered SysV init script "
+        "(/etc/init.d, rc*.d, rc.local) runs as root "
+        "at boot",
+    "R-ORINA-SYSV-INIT-UNKNOWN":
+        "SysV init scripts unreadable, so an "
+        "unregistered script cannot be ruled out",
+    "R-ORINA-TMPFILES-SYSUSERS-NEW":
+        "an unregistered or altered tmpfiles/sysusers entry "
+        "(tmpfiles.d, sysusers.d) creates files, adjusts "
+        "permissions, or creates accounts and group "
+        "memberships as root at boot",
+    "R-ORINA-TMPFILES-SYSUSERS-UNKNOWN":
+        "tmpfiles/sysusers configuration unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-BOOT-HOOKS-NEW":
+        "an unregistered or altered boot-image hook "
+        "(initramfs-tools, dracut, kernel-install) runs as "
+        "root at the next kernel update or image rebuild "
+        "and lands inside the initial RAM disk",
+    "R-ORINA-BOOT-HOOKS-UNKNOWN":
+        "boot-image hooks unreadable, so an unregistered "
+        "hook cannot be ruled out",
+    "R-ORINA-BOOT-LOADER-NEW":
+        "an unregistered or altered boot-loader setting "
+        "(grub.d, /etc/default/grub, systemd-boot entries) "
+        "runs as root at grub-mkconfig time or replaces the "
+        "kernel and boot arguments at the next boot",
+    "R-ORINA-BOOT-LOADER-UNKNOWN":
+        "boot-loader settings unreadable, so an unregistered "
+        "setting cannot be ruled out",
+    "R-ORINA-MOTD-SCRIPTS-NEW":
+        "an unregistered or altered MOTD script "
+        "(/etc/update-motd.d) runs as root via pam_motd "
+        "at the next login",
+    "R-ORINA-MOTD-SCRIPTS-UNKNOWN":
+        "MOTD scripts unreadable, so an unregistered "
+        "script cannot be ruled out",
+    "R-ORINA-BINFMT-CONFIG-NEW":
+        "an unregistered or altered binfmt setting "
+        "(binfmt.d) launches the named interpreter when "
+        "a matching binary format is executed",
+    "R-ORINA-BINFMT-CONFIG-UNKNOWN":
+        "binfmt settings unreadable, so an unregistered "
+        "setting cannot be ruled out",
+    "R-ORINA-SCHEDULED-JOBS-NEW":
+        "an unregistered or altered at job or incron "
+        "table runs at the scheduled time or on a file "
+        "event",
+    "R-ORINA-SCHEDULED-JOBS-UNKNOWN":
+        "at/incron entries unreadable, so an unregistered "
+        "job cannot be ruled out",
+    "R-ORINA-LAUNCHD-JOBS-NEW":
+        "an unregistered or altered macOS launchd job "
+        "(LaunchAgents/Daemons) runs at login or boot",
+    "R-ORINA-LAUNCHD-JOBS-UNKNOWN":
+        "launchd jobs unreadable, so an unregistered "
+        "job cannot be ruled out",
+    "R-ORINA-AUDIT-CONFIG-NEW":
+        "an unregistered or altered Linux audit setting "
+        "(auditd, rules, plugins) can disable or punch "
+        "holes in auditing, or run as root",
+    "R-ORINA-AUDIT-CONFIG-UNKNOWN":
+        "audit settings unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-SYSLOG-CONFIG-NEW":
+        "an unregistered or altered log daemon setting "
+        "(rsyslog, syslog-ng) can run a program or "
+        "suppress or forward logs",
+    "R-ORINA-SYSLOG-CONFIG-UNKNOWN":
+        "log daemon settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-FIREWALL-CONFIG-NEW":
+        "an unregistered or altered firewall setting "
+        "(nftables, iptables, ufw, firewalld) widens what "
+        "is reachable from outside without adding a "
+        "listening port",
+    "R-ORINA-FIREWALL-CONFIG-UNKNOWN":
+        "firewall settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-VPN-CONFIG-NEW":
+        "an unregistered or altered VPN setting "
+        "(WireGuard, OpenVPN, strongSwan) can run a "
+        "command as root on connect or redirect traffic",
+    "R-ORINA-VPN-CONFIG-UNKNOWN":
+        "VPN settings unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-FAIL2BAN-CONFIG-NEW":
+        "an unregistered or altered fail2ban setting "
+        "(jail, action, filter) can run a command as "
+        "root on ban or disable automatic banning",
+    "R-ORINA-FAIL2BAN-CONFIG-UNKNOWN":
+        "fail2ban settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-CLOUD-INIT-CONFIG-NEW":
+        "an unregistered or altered cloud-init setting "
+        "(cloud.cfg, cloud.cfg.d) can run a command as "
+        "root at boot or add an account or key",
+    "R-ORINA-CLOUD-INIT-CONFIG-UNKNOWN":
+        "cloud-init settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-CONTAINER-RUNTIME-CONFIG-NEW":
+        "an unregistered or altered container runtime "
+        "setting (Docker, containerd, Podman) can expose "
+        "an unauthenticated API or hijack the runtime or "
+        "registry source",
+    "R-ORINA-CONTAINER-RUNTIME-CONFIG-UNKNOWN":
+        "container runtime settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MAIL-CONFIG-NEW":
+        "an unregistered or altered mail forwarding or "
+        "delivery setting (aliases, Postfix, Dovecot) "
+        "can run a command on incoming mail or hijack "
+        "where mail is forwarded",
+    "R-ORINA-MAIL-CONFIG-UNKNOWN":
+        "mail forwarding and delivery settings "
+        "unreadable, so an unregistered entry cannot "
+        "be ruled out",
+    "R-ORINA-WEB-SERVER-CONFIG-NEW":
+        "an unregistered or altered web server setting "
+        "(nginx, Apache, Caddy, lighttpd) can hijack "
+        "where traffic is proxied, what is published, "
+        "or who must authenticate",
+    "R-ORINA-WEB-SERVER-CONFIG-UNKNOWN":
+        "web server settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-DATABASE-CONFIG-NEW":
+        "an unregistered or altered database server "
+        "setting (Redis, PostgreSQL, MySQL, MongoDB, "
+        "Elasticsearch) can weaken authentication, "
+        "widen exposure, or load a module",
+    "R-ORINA-DATABASE-CONFIG-UNKNOWN":
+        "database server settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-DIRECTORY-SERVICE-CONFIG-NEW":
+        "an unregistered or altered directory "
+        "authentication setting (SSSD, Kerberos, LDAP) "
+        "can redirect authentication or weaken TLS "
+        "verification",
+    "R-ORINA-DIRECTORY-SERVICE-CONFIG-UNKNOWN":
+        "directory authentication settings unreadable, "
+        "so an unregistered entry cannot be ruled out",
+    "R-ORINA-DISPLAY-MANAGER-CONFIG-NEW":
+        "an unregistered or altered display manager "
+        "setting (GDM, SDDM, LightDM, greetd) can enable "
+        "automatic login or run a command at login",
+    "R-ORINA-DISPLAY-MANAGER-CONFIG-UNKNOWN":
+        "display manager settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-FILE-SHARING-CONFIG-NEW":
+        "an unregistered or altered file sharing "
+        "setting (NFS exports, Samba, FTP) can widen "
+        "the shared scope or allow anonymous access",
+    "R-ORINA-FILE-SHARING-CONFIG-UNKNOWN":
+        "file sharing settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-PROXY-CONFIG-NEW":
+        "an unregistered or altered proxy setting "
+        "(Squid, HAProxy, Privoxy, tinyproxy) can "
+        "widen relay scope or redirect traffic",
+    "R-ORINA-PROXY-CONFIG-UNKNOWN":
+        "proxy settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-DNS-SERVER-CONFIG-NEW":
+        "an unregistered or altered DNS server "
+        "setting (BIND, Unbound, dnsmasq, PowerDNS) "
+        "can redirect name resolution or widen "
+        "recursion scope",
+    "R-ORINA-DNS-SERVER-CONFIG-UNKNOWN":
+        "DNS server settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-DHCP-SERVER-CONFIG-NEW":
+        "an unregistered or altered DHCP server "
+        "setting (ISC DHCP, Kea) can redirect clients "
+        "or PXE boot targets",
+    "R-ORINA-DHCP-SERVER-CONFIG-UNKNOWN":
+        "DHCP server settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-TIME-SYNC-CONFIG-NEW":
+        "an unregistered or altered time synchronization "
+        "setting (chrony, NTP, systemd-timesyncd) can shift "
+        "the clock source or widen what time steps are accepted",
+    "R-ORINA-TIME-SYNC-CONFIG-UNKNOWN":
+        "time synchronization settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-BACKUP-CONFIG-NEW":
+        "an unregistered or altered backup setting "
+        "(borgmatic, rclone, rsnapshot) can redirect where "
+        "backups go or what they include",
+    "R-ORINA-BACKUP-CONFIG-UNKNOWN":
+        "backup settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MONITORING-CONFIG-NEW":
+        "an unregistered or altered monitoring setting "
+        "(snmpd, Zabbix, Telegraf) can add a remote "
+        "execution entry or redirect where metrics go",
+    "R-ORINA-MONITORING-CONFIG-UNKNOWN":
+        "monitoring settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MESSAGE-BROKER-CONFIG-NEW":
+        "an unregistered or altered message broker setting "
+        "(Mosquitto, RabbitMQ, Kafka) can allow anonymous "
+        "access or change how clients authenticate",
+    "R-ORINA-MESSAGE-BROKER-CONFIG-UNKNOWN":
+        "message broker settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-CI-RUNNER-CONFIG-NEW":
+        "an unregistered or altered CI runner setting "
+        "(GitLab Runner, Buildkite, CircleCI Runner) can "
+        "change job execution privilege or where jobs connect",
+    "R-ORINA-CI-RUNNER-CONFIG-UNKNOWN":
+        "CI runner settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MAC-POLICY-CONFIG-NEW":
+        "an unregistered or altered mandatory access "
+        "control setting (AppArmor, SELinux) can remove "
+        "kernel enforcement without changing listeners",
+    "R-ORINA-MAC-POLICY-CONFIG-UNKNOWN":
+        "mandatory access control settings unreadable, "
+        "so an unregistered entry cannot be ruled out",
+    "R-ORINA-PACKAGE-SIGNING-KEYS-NEW":
+        "an unregistered or replaced package signing key "
+        "(apt trusted.gpg.d, apt keyrings, rpm-gpg) can make "
+        "packages signed with that key install as genuine",
+    "R-ORINA-PACKAGE-SIGNING-KEYS-UNKNOWN":
+        "package signing keys unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-ACCOUNT-DEFAULTS-NEW":
+        "an unregistered or altered account-creation "
+        "default (login.defs, useradd, adduser, skel) can "
+        "pass weak defaults or persistence to the next "
+        "account created",
+    "R-ORINA-ACCOUNT-DEFAULTS-UNKNOWN":
+        "account-creation defaults unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MOUNT-CONFIG-NEW":
+        "an unregistered or altered boot mount setting "
+        "(fstab, crypttab) can replace system files or "
+        "run a script as root at the next boot",
+    "R-ORINA-MOUNT-CONFIG-UNKNOWN":
+        "boot mount settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-OPENSSL-CONFIG-NEW":
+        "an unregistered or altered OpenSSL setting "
+        "(openssl.cnf) can load an arbitrary library "
+        "into every process that uses OpenSSL",
+    "R-ORINA-OPENSSL-CONFIG-UNKNOWN":
+        "OpenSSL settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-GNUPG-CONFIG-NEW":
+        "an unregistered or altered GnuPG setting "
+        "(~/.gnupg/*.conf) can run an arbitrary "
+        "pinentry program or change verification",
+    "R-ORINA-GNUPG-CONFIG-UNKNOWN":
+        "GnuPG settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-SSH-HOST-TRUST-NEW":
+        "an unregistered or altered SSH host trust entry "
+        "(known_hosts) can make a fake host trusted "
+        "without a warning, including via @cert-authority",
+    "R-ORINA-SSH-HOST-TRUST-UNKNOWN":
+        "SSH host trust unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-HTTP-CLIENT-CONFIG-NEW":
+        "an unregistered or altered HTTP client setting "
+        "(~/.curlrc, ~/.wgetrc, /etc/wgetrc) can disable "
+        "TLS verification or route traffic through an "
+        "attacker for every later curl/wget run",
+    "R-ORINA-HTTP-CLIENT-CONFIG-UNKNOWN":
+        "HTTP client settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-BROWSER-EXTENSIONS-NEW":
+        "an unregistered browser extension, or wider "
+        "permissions on an existing one, can read page "
+        "content, input, and sessions on every site",
+    "R-ORINA-BROWSER-EXTENSIONS-UNKNOWN":
+        "browser extensions unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-IDE-EXTENSIONS-NEW":
+        "an unregistered IDE extension, or wider "
+        "activation or dependencies on an existing one, "
+        "runs arbitrary code whenever the editor opens, "
+        "with access to source, terminals, and tokens",
+    "R-ORINA-IDE-EXTENSIONS-UNKNOWN":
+        "IDE extensions unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-MCP-SERVERS-NEW":
+        "an unregistered MCP server, or an altered "
+        "command or endpoint on an existing one, runs "
+        "an arbitrary command whenever the AI tool "
+        "starts, with access to files and tokens",
+    "R-ORINA-MCP-SERVERS-UNKNOWN":
+        "MCP server settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-AGENT-HOOKS-NEW":
+        "an unregistered AI agent hook, or an altered "
+        "command on an existing one, runs an arbitrary "
+        "command whenever the AI tool is used, with "
+        "access to files and tokens",
+    "R-ORINA-AGENT-HOOKS-UNKNOWN":
+        "AI agent hook settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-AGENT-PERMISSIONS-NEW":
+        "an unregistered AI agent permission, or a "
+        "weakened deny, approval, or sandbox setting, "
+        "widens what runs without approval, with access "
+        "to files and tokens",
+    "R-ORINA-AGENT-PERMISSIONS-UNKNOWN":
+        "AI agent permission settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-AGENT-INSTRUCTIONS-NEW":
+        "an unregistered AI agent instruction or skill, "
+        "or an altered existing one, is loaded as "
+        "instructions whenever the AI tool opens, with "
+        "access to files and tokens",
+    "R-ORINA-AGENT-INSTRUCTIONS-UNKNOWN":
+        "AI agent instructions and skills unreadable, so "
+        "an unregistered entry cannot be ruled out",
+    "R-ORINA-DEV-AUTOEXEC-NEW":
+        "an unregistered dev-tool auto-exec setting, or an "
+        "altered existing one, runs an arbitrary command "
+        "when a project opens or a directory is entered, "
+        "with access to files and tokens",
+    "R-ORINA-DEV-AUTOEXEC-UNKNOWN":
+        "dev-tool auto-exec settings unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-KUBECONFIG-TRUST-NEW":
+        "an unregistered kubeconfig cluster endpoint, or "
+        "an altered existing one, sends kubectl "
+        "credentials to another party or disables TLS "
+        "verification",
+    "R-ORINA-KUBECONFIG-TRUST-UNKNOWN":
+        "kubeconfig cluster endpoints unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-HELM-REPOS-NEW":
+        "an unregistered Helm chart repository, or an "
+        "altered existing one, points chart downloads at "
+        "another party or disables TLS verification",
+    "R-ORINA-HELM-REPOS-UNKNOWN":
+        "Helm chart repositories unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-TERRAFORM-CONFIG-NEW":
+        "an unregistered Terraform CLI configuration, or "
+        "an altered existing one, points provider "
+        "downloads at another party or runs a credential "
+        "helper",
+    "R-ORINA-TERRAFORM-CONFIG-UNKNOWN":
+        "Terraform CLI configuration unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-ANSIBLE-CONFIG-NEW":
+        "an unregistered Ansible configuration, or an "
+        "altered existing one, points executable code "
+        "paths at another party or disables host key "
+        "checking",
+    "R-ORINA-ANSIBLE-CONFIG-UNKNOWN":
+        "Ansible configuration unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-VAGRANT-CONFIG-NEW":
+        "an unregistered Vagrant configuration, or an "
+        "altered existing one, runs Ruby code on every "
+        "vagrant invocation or swaps a plugin source",
+    "R-ORINA-VAGRANT-CONFIG-UNKNOWN":
+        "Vagrant configuration unreadable, so an "
+        "unregistered entry cannot be ruled out",
+    "R-ORINA-PACKER-PLUGINS-NEW":
+        "an unregistered Packer plugin, or an altered "
+        "existing one, runs on the next packer invocation",
+    "R-ORINA-PACKER-PLUGINS-UNKNOWN":
+        "Packer plugins unreadable, so an unregistered "
+        "entry cannot be ruled out",
+    "R-ORINA-PACKAGE-CONFIG-UNKNOWN":
+        "package manager source settings unreadable, so an "
+        "unregistered source cannot be ruled out",
     "R-ORINA-UPDATES-PENDING":
         "pending updates leave known vulnerabilities in place",
     "R-ORINA-REBOOT-REQUIRED":
@@ -189,6 +882,368 @@ PLAYBOOK_GUIDANCE = {
     # 到達範囲の拡大は設定変更でもアカウント侵害でもありうる
     "R-ORINA-TAILNET-EXPOSURE": ("account_compromise",),
     "R-ORINA-LEDGER-BROKEN": ("common_initial",),
+    # 未登録の鍵の追加はアカウント侵害の永続化でありうる
+    "R-ORINA-AUTHORIZED-KEY-NEW": ("account_compromise",),
+    "R-ORINA-AUTHORIZED-KEY-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の user ユニット追加・書き換えも永続化でありうる
+    "R-ORINA-USER-UNIT-NEW": ("account_compromise",),
+    "R-ORINA-USER-UNIT-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の crontab 行の追加・書き換えも永続化でありうる
+    "R-ORINA-CRONTAB-NEW": ("account_compromise",),
+    "R-ORINA-CRONTAB-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のシェル起動行の追加・書き換えも永続化でありうる
+    "R-ORINA-SHELL-RC-NEW": ("account_compromise",),
+    "R-ORINA-SHELL-RC-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の autostart 項目の追加・書き換えも永続化でありうる
+    "R-ORINA-AUTOSTART-NEW": ("account_compromise",),
+    "R-ORINA-AUTOSTART-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の git 実行系キーの追加・書き換えも永続化でありうる
+    "R-ORINA-GIT-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-GIT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の environment.d 危険変数の追加・書き換えも
+    # 永続化・注入でありうる
+    "R-ORINA-ENVIRONMENT-D-NEW": ("account_compromise",),
+    "R-ORINA-ENVIRONMENT-D-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の SSH 設定実行系指令の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-SSH-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-SSH-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の D-Bus サービスの追加・Exec 書き換えも
+    # 永続化でありうる
+    "R-ORINA-DBUS-SERVICE-NEW": ("account_compromise",),
+    "R-ORINA-DBUS-SERVICE-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のデスクトップ項目の追加・Exec 書き換えも
+    # 永続化でありうる
+    "R-ORINA-DESKTOP-ENTRY-NEW": ("account_compromise",),
+    "R-ORINA-DESKTOP-ENTRY-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Python 起動時実行の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-PYTHON-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-PYTHON-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Native Messaging ホスト定義の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-NATIVE-MESSAGING-NEW": ("account_compromise",),
+    "R-ORINA-NATIVE-MESSAGING-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の fish 起動ファイルの行の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-FISH-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-FISH-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Gradle 初期化スクリプトの行の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-GRADLE-INIT-NEW": ("account_compromise",),
+    "R-ORINA-GRADLE-INIT-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のエディタ起動ファイルの行の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-EDITOR-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-EDITOR-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の tmux/screen 起動ファイルの行の追加・書き換えも
+    # 永続化でありうる
+    "R-ORINA-TERMINAL-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-TERMINAL-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のクラウドCLI資格情報の実行系設定も永続化でありうる
+    "R-ORINA-CREDENTIAL-EXEC-NEW": ("account_compromise",),
+    "R-ORINA-CREDENTIAL-EXEC-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のログイン時起動スクリプトの行も永続化でありうる
+    "R-ORINA-SESSION-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-SESSION-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録のパッケージ取得先も供給網の永続化でありうる
+    "R-ORINA-SYSTEMD-GENERATOR-NEW": ("account_compromise",),
+    "R-ORINA-SYSTEMD-GENERATOR-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PACKAGE-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-PACKAGE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の PowerShell 等の起動行も永続化でありうる
+    "R-ORINA-ALT-SHELL-STARTUP-NEW": ("account_compromise",),
+    "R-ORINA-ALT-SHELL-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Windows 自動起動項目も永続化でありうる
+    "R-ORINA-WINDOWS-AUTOSTART-NEW": ("account_compromise",),
+    "R-ORINA-WINDOWS-AUTOSTART-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Windows タスク定義も永続化でありうる
+    "R-ORINA-WINDOWS-TASKS-NEW": ("account_compromise",),
+    "R-ORINA-WINDOWS-TASKS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Windows サービス登録も永続化でありうる
+    "R-ORINA-WINDOWS-SERVICES-NEW": ("account_compromise",),
+    "R-ORINA-WINDOWS-SERVICES-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の Windows レジストリ永続化項目も永続化でありうる
+    "R-ORINA-WINDOWS-REGISTRY-PERSISTENCE-NEW":
+        ("account_compromise",),
+    "R-ORINA-WINDOWS-REGISTRY-PERSISTENCE-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    # 未登録の WMI 購読・ld.so 注入・システム cron も
+    # 永続化でありうる
+    "R-ORINA-WINDOWS-WMI-PERSISTENCE-NEW":
+        ("account_compromise",),
+    "R-ORINA-WINDOWS-WMI-PERSISTENCE-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-LD-PRELOAD-NEW": ("account_compromise",),
+    "R-ORINA-LD-PRELOAD-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSTEM-CRON-NEW": ("account_compromise",),
+    "R-ORINA-SYSTEM-CRON-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSTEM-UNIT-NEW": ("account_compromise",),
+    "R-ORINA-SYSTEM-UNIT-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PAM-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-PAM-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SUDOERS-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-SUDOERS-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PRIVILEGED-ACCOUNT-NEW":
+        ("account_compromise",),
+    "R-ORINA-PRIVILEGED-ACCOUNT-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-UDEV-RULE-NEW": ("account_compromise",),
+    "R-ORINA-UDEV-RULE-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-KERNEL-MODULE-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-KERNEL-MODULE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-APT-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-APT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSTEM-SHELL-STARTUP-NEW":
+        ("account_compromise",),
+    "R-ORINA-SYSTEM-SHELL-STARTUP-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-CA-TRUST-NEW": ("account_compromise",),
+    "R-ORINA-CA-TRUST-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-NAME-RESOLUTION-NEW": ("account_compromise",),
+    "R-ORINA-NAME-RESOLUTION-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSTEM-PACKAGE-REPOS-NEW":
+        ("account_compromise",),
+    "R-ORINA-SYSTEM-PACKAGE-REPOS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSTEM-GENERATORS-NEW":
+        ("account_compromise",),
+    "R-ORINA-SYSTEM-GENERATORS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-POLKIT-RULES-NEW": ("account_compromise",),
+    "R-ORINA-POLKIT-RULES-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-NETWORK-HOOKS-NEW": ("account_compromise",),
+    "R-ORINA-NETWORK-HOOKS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-LOGROTATE-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-LOGROTATE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSCTL-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-SYSCTL-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSV-INIT-NEW": ("account_compromise",),
+    "R-ORINA-SYSV-INIT-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-TMPFILES-SYSUSERS-NEW": ("account_compromise",),
+    "R-ORINA-TMPFILES-SYSUSERS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-BOOT-HOOKS-NEW": ("account_compromise",),
+    "R-ORINA-BOOT-HOOKS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-BOOT-LOADER-NEW": ("account_compromise",),
+    "R-ORINA-BOOT-LOADER-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MOTD-SCRIPTS-NEW": ("account_compromise",),
+    "R-ORINA-MOTD-SCRIPTS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-BINFMT-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-BINFMT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SCHEDULED-JOBS-NEW": ("account_compromise",),
+    "R-ORINA-SCHEDULED-JOBS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-LAUNCHD-JOBS-NEW": ("account_compromise",),
+    "R-ORINA-LAUNCHD-JOBS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-AUDIT-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-AUDIT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SYSLOG-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-SYSLOG-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-FIREWALL-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-FIREWALL-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-VPN-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-VPN-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-FAIL2BAN-CONFIG-NEW": ("account_compromise",),
+    "R-ORINA-FAIL2BAN-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-CLOUD-INIT-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-CLOUD-INIT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-CONTAINER-RUNTIME-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-CONTAINER-RUNTIME-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MAIL-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-MAIL-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-WEB-SERVER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-WEB-SERVER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DATABASE-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-DATABASE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DIRECTORY-SERVICE-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-DIRECTORY-SERVICE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DISPLAY-MANAGER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-DISPLAY-MANAGER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-FILE-SHARING-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-FILE-SHARING-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PROXY-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-PROXY-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DNS-SERVER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-DNS-SERVER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DHCP-SERVER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-DHCP-SERVER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-TIME-SYNC-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-TIME-SYNC-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-BACKUP-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-BACKUP-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MONITORING-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-MONITORING-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MESSAGE-BROKER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-MESSAGE-BROKER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-CI-RUNNER-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-CI-RUNNER-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MAC-POLICY-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-MAC-POLICY-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PACKAGE-SIGNING-KEYS-NEW":
+        ("account_compromise",),
+    "R-ORINA-PACKAGE-SIGNING-KEYS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-ACCOUNT-DEFAULTS-NEW":
+        ("account_compromise",),
+    "R-ORINA-ACCOUNT-DEFAULTS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MOUNT-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-MOUNT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-OPENSSL-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-OPENSSL-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-GNUPG-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-GNUPG-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-SSH-HOST-TRUST-NEW":
+        ("account_compromise",),
+    "R-ORINA-SSH-HOST-TRUST-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-HTTP-CLIENT-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-HTTP-CLIENT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-BROWSER-EXTENSIONS-NEW":
+        ("account_compromise",),
+    "R-ORINA-BROWSER-EXTENSIONS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-IDE-EXTENSIONS-NEW":
+        ("account_compromise",),
+    "R-ORINA-IDE-EXTENSIONS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-MCP-SERVERS-NEW":
+        ("account_compromise",),
+    "R-ORINA-MCP-SERVERS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-AGENT-HOOKS-NEW":
+        ("account_compromise",),
+    "R-ORINA-AGENT-HOOKS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-AGENT-PERMISSIONS-NEW":
+        ("account_compromise",),
+    "R-ORINA-AGENT-PERMISSIONS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-AGENT-INSTRUCTIONS-NEW":
+        ("account_compromise",),
+    "R-ORINA-AGENT-INSTRUCTIONS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-DEV-AUTOEXEC-NEW":
+        ("account_compromise",),
+    "R-ORINA-DEV-AUTOEXEC-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-KUBECONFIG-TRUST-NEW":
+        ("account_compromise",),
+    "R-ORINA-KUBECONFIG-TRUST-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-HELM-REPOS-NEW":
+        ("account_compromise",),
+    "R-ORINA-HELM-REPOS-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-TERRAFORM-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-TERRAFORM-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-ANSIBLE-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-ANSIBLE-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-VAGRANT-CONFIG-NEW":
+        ("account_compromise",),
+    "R-ORINA-VAGRANT-CONFIG-UNKNOWN":
+        ("common_initial", "account_compromise"),
+    "R-ORINA-PACKER-PLUGINS-NEW":
+        ("account_compromise",),
+    "R-ORINA-PACKER-PLUGINS-UNKNOWN":
+        ("common_initial", "account_compromise"),
     "R-GUARDIAN-UNKNOWN-SUCCESS": ("account_compromise", "key_leak"),
     "R-GUARDIAN-OFF-HOURS": ("account_compromise",),
     "R-GUARDIAN-BURST": ("common_initial",),
@@ -205,6 +1260,7 @@ PLAYBOOK_GUIDANCE = {
 NO_PLAYBOOK_SCENE = frozenset({
     "R-ORINA-PUBLIC-PORT",
     "R-ORINA-SSH-PASSWORD",
+    "R-ORINA-SSH-UNKNOWN",
     "R-ORINA-NO-BASELINE",
     "R-ORINA-UPDATES-PENDING",
     "R-ORINA-REBOOT-REQUIRED",
@@ -298,8 +1354,17 @@ def react_code(task_id) -> str:
     return task_id[:REACT_CODE_LEN] if isinstance(task_id, str) else ""
 
 
+UNKNOWN_VERDICT = "unknown"
+# 並び順は deny、判定不明、boundary。集約所見の判定自体は
+# 従来どおり最新の記録で決まる (読める判定で再記録されれば
+# unknown から戻り、読めなくなれば unknown として残る)。
+_VERDICT_RANK = {policy.BOUNDARY: 0, UNKNOWN_VERDICT: 1,
+                 policy.DENY: 2}
+PENDING_VERDICTS = (policy.BOUNDARY, policy.DENY, UNKNOWN_VERDICT)
+
+
 def pending_findings(rows) -> list:
-    """未反応の boundary / deny 観測を、繰り返しをまとめて返す。
+    """未反応の boundary / deny / 判定不明の観測をまとめて返す。
 
     巡回所見は (rule_id, subject) でまとめ、最新の task_id と
     繰り返し回数を残す。SSH 集計は接続元ごとに別の観測なので
@@ -307,6 +1372,9 @@ def pending_findings(rows) -> list:
     集約所見のどれかへの反応でその時点までの繰り返しは消える
     (古い繰り返しが反応後も再浮上しない)。反応の後に同じ所見が
     また記録されれば、新しい未反応として戻る。allow は対象外。
+    decision が boundary / deny / allow のどれでもない観測は
+    unknown として未反応に残す (判定が読めない分を沈黙させず、
+    反応で消せる形にする。誤報率の分母は boundary のまま)。
     first_seen は今の未反応が始まった最も古い記録時刻 (ISO、
     読める時刻が無ければ None) で、反応後の再記録では数え直す。
     時刻が読めない繰り返しは undated_repeats に数え、経過日数を
@@ -330,8 +1398,10 @@ def pending_findings(rows) -> list:
         if action not in (guardian.ACTION, orina_patrol.ACTION):
             continue
         verdict = row.get("decision")
-        if verdict not in (policy.BOUNDARY, policy.DENY):
+        if verdict == policy.ALLOW:
             continue
+        if verdict not in (policy.BOUNDARY, policy.DENY):
+            verdict = UNKNOWN_VERDICT
         task_id = _safe(row.get("task_id"), _SAFE_ID)
         if not task_id:
             continue
@@ -357,8 +1427,10 @@ def pending_findings(rows) -> list:
                 "first_seen": None,
                 "undated_repeats": 0,
                 "counts": _counts(detail),
-                "playbook_scenes": list(
-                    PLAYBOOK_GUIDANCE.get(rule_id, ())),
+                # 判定不明はルール名だけで事故場面へ案内しない
+                "playbook_scenes": (
+                    [] if verdict == UNKNOWN_VERDICT else list(
+                        PLAYBOOK_GUIDANCE.get(rule_id, ()))),
             }
             order.append(key)
         item = grouped[key]
@@ -373,29 +1445,35 @@ def pending_findings(rows) -> list:
         item["task_id"] = task_id
         item["react_code"] = react_code(task_id)
         item["verdict"] = verdict
+        item["playbook_scenes"] = (
+            [] if verdict == UNKNOWN_VERDICT else list(
+                PLAYBOOK_GUIDANCE.get(rule_id, ())))
         item["counts"] = _counts(detail)
-    # deny を先に、その中では記録順
+    # deny、判定不明、boundary の順。その中では記録順
     items = [grouped[key] for key in order]
-    return sorted(items, key=lambda i: i["verdict"] != policy.DENY)
+    return sorted(
+        items, key=lambda i: -_VERDICT_RANK[i["verdict"]])
 
 
 def pending_age_days(item, now):
     """未反応1件の経過日数 (24時間単位の切り捨て)。
 
-    記録時刻が読めない・未来のものは None で、0日とは言わない。
+    記録時刻が読めない・時計ずれ許容を超えて未来のものは None で、
+    0日とは言わない。許容内の未来 (時計補正直後) は0日。
     時刻が読めない繰り返しが混ざる場合は、読める最古からの
     日数 (下限) を返し、確定値かどうかは pending_age_summary の
     unknown_time で区別する。
     """
     first_seen = _parse_ts(item.get("first_seen")) \
         if isinstance(item, dict) else None
-    if first_seen is None or now is None or first_seen > now:
+    if first_seen is None or now is None or first_seen > now + timedelta(
+            seconds=ledger.CLOCK_SKEW_TOLERANCE_SECONDS):
         return None
-    return (now - first_seen).days
+    return max(0, (now - first_seen).days)
 
 
 def pending_age_summary(items, now) -> dict:
-    """未反応の最古経過日数を boundary / deny 別にまとめる。
+    """未反応の最古経過日数を boundary / deny / unknown 別にまとめる。
 
     再通知を続けるか打ち切るかの判断材料で、送信はしない。
     oldest_age_days は時刻が読める分の中の最古で、読めない・
@@ -404,7 +1482,7 @@ def pending_age_summary(items, now) -> dict:
     分が無ければ oldest_age_days は None で、0日とは書かない。
     """
     summary = {}
-    for verdict in (policy.BOUNDARY, policy.DENY):
+    for verdict in PENDING_VERDICTS:
         ages = []
         unknown = 0
         count = 0
@@ -428,7 +1506,7 @@ def pending_age_summary(items, now) -> dict:
              if part["oldest_age_days"] is not None]
     summary["unknown_time"] = sum(
         summary[verdict]["unknown_time"]
-        for verdict in (policy.BOUNDARY, policy.DENY))
+        for verdict in PENDING_VERDICTS)
     summary["oldest_age_days"] = max(dated) if dated else None
     return summary
 
@@ -436,7 +1514,8 @@ def pending_age_summary(items, now) -> dict:
 def resolve_react_code(rows, code) -> str:
     """反応コード (または task_id 全文) を task_id へ解決する。
 
-    台帳内の boundary / deny 観測だけが候補。全文一致があれば
+    台帳内の boundary / deny / 判定不明 (allow 以外) 観測だけが
+    候補で、pending_findings が未反応に出す集合と揃える。全文一致があれば
     それを優先し、前方一致は REACT_CODE_MIN 字以上で一意な
     ときだけ通す。未知・曖昧・短すぎるコードは止め、反応を
     別観測へ付け間違えない。
@@ -451,7 +1530,7 @@ def resolve_react_code(rows, code) -> str:
         if row.get("action") not in (guardian.ACTION,
                                      orina_patrol.ACTION):
             continue
-        if row.get("decision") not in (policy.BOUNDARY, policy.DENY):
+        if row.get("decision") == policy.ALLOW:
             continue
         task_id = _safe(row.get("task_id"), _SAFE_ID)
         if task_id and task_id not in seen:
@@ -497,6 +1576,12 @@ def renotify_status(rows, items, *, now) -> dict:
     pending_fingerprint が今の集合と一致するものだけ数える。
     指紋の無い旧送信は数えず、未測定として区別する
     (legacy_sends)。間隔内・打ち切り後は eligible=False。
+    次回時刻は最終送信＋間隔＋時計ずれ許容
+    (ledger.CLOCK_SKEW_TOLERANCE_SECONDS) で、送信時の時計の
+    遅れが許容内なら補正後も実時間より早く開かない。打ち切りは
+    回数だけで決まり、時計の遅れ・補正で再び開くことはない。
+    時刻が読めない・許容を超えて未来の送信行は検証済み台帳には
+    現れない (ledger の走査が止める) 前提で、ここでは数えない。
     """
     fingerprint = pending_fingerprint(items) if items else ""
     sends = []
@@ -520,7 +1605,8 @@ def renotify_status(rows, items, *, now) -> dict:
     next_at = None
     if count and count < MAX_NOTIFICATIONS:
         next_at = sends[-1] + timedelta(
-            hours=RENOTIFY_INTERVAL_HOURS)
+            hours=RENOTIFY_INTERVAL_HOURS,
+            seconds=ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
     exhausted = count >= MAX_NOTIFICATIONS
     eligible = bool(items) and not exhausted and (
         next_at is None or now >= next_at)
@@ -1171,21 +2257,28 @@ def build_draft(rows, *, limit: int = DEFAULT_LIMIT, now=None,
             f"limit は1-{MAX_LIMIT}の整数で指定する")
     if now is None:
         now = datetime.now(JST)
+        # 日付のみ項目の基準はJST日付と端末現地日の遅い方
+        date_as_of = orina_restore_record._today_date()
     elif not isinstance(now, datetime) or now.tzinfo is None:
         raise NotifyDraftError("now はタイムゾーンつきで指定する")
+    else:
+        date_as_of = max(now.astimezone(JST).date(), now.date())
     maintenance = maintenance_summary(
         restore_record, revocation_inventory,
-        as_of=now.astimezone(JST).date())
+        as_of=date_as_of)
     items = pending_findings(rows)
     renotify = renotify_status(rows, items, now=now)
     playbook = playbook_summary(items, lang, maintenance)
     boundary = sum(1 for i in items if i["verdict"] == policy.BOUNDARY)
     deny = sum(1 for i in items if i["verdict"] == policy.DENY)
+    unknown = sum(
+        1 for i in items if i["verdict"] == UNKNOWN_VERDICT)
     incident_drill = orina_incident_drill.summary()
     if not items and not maintenance["needs_attention"]:
         return {"draft": "", "draft_sha256": "",
                 "pending": 0, "shown": 0,
-                "boundary": 0, "deny": 0, "sent": False,
+                "boundary": 0, "deny": 0, "unknown": 0,
+                "sent": False,
                 "lang": lang,
                 "playbook": playbook, "maintenance": maintenance,
                 "renotify": renotify,
@@ -1193,7 +2286,8 @@ def build_draft(rows, *, limit: int = DEFAULT_LIMIT, now=None,
     if lang == "en":
         if items:
             header = (f"Orina: {len(items)} unreacted observations "
-                      f"(boundary {boundary} / deny {deny}). "
+                      f"(boundary {boundary} / deny {deny} / "
+                      f"unknown {unknown}). "
                       "Recording only: nothing was blocked and no "
                       "settings were changed.")
             footer = ("Actions and sending only after approval. "
@@ -1207,7 +2301,8 @@ def build_draft(rows, *, limit: int = DEFAULT_LIMIT, now=None,
                       "Sending also needs approval.")
     elif items:
         header = (f"Orina: 未反応の観測が{len(items)}件ある"
-                  f" (boundary {boundary} / deny {deny})。"
+                  f" (boundary {boundary} / deny {deny} / "
+                  f"unknown {unknown})。"
                   "記録のみで、遮断・設定変更はしていない。")
         footer = ("対処・送信は承認後。各行で ok / fix / stop と"
                   "反応してほしい。")
@@ -1292,7 +2387,8 @@ def build_draft(rows, *, limit: int = DEFAULT_LIMIT, now=None,
         draft = draft[:DISCORD_MAX_CHARS]
     return {"draft": draft, "draft_sha256": draft_digest(draft),
             "pending": len(items), "shown": shown,
-            "boundary": boundary, "deny": deny, "sent": False,
+            "boundary": boundary, "deny": deny,
+            "unknown": unknown, "sent": False,
             "lang": lang,
             "playbook": playbook, "maintenance": maintenance,
             "renotify": renotify,
@@ -1798,8 +2894,13 @@ def diagnose_delivery(config_values, environ, *, channel="all",
             continue
         for key, field in channels[chan]["fields"].items():
             if field["status"] != "ok":
+                # 不足は blockers と経路表示で区別できるよう残す。
+                # ただし選択範囲に ready な経路が1つでもあれば、
+                # もう一方の設定を次の一手にはしない (1経路で
+                # 送れるため、両方の設定が要るように見せない)
                 blockers.append(f"{key}_{field['status']}")
-                next_actions.append(f"set_or_fix:{key}")
+                if not ready_channels:
+                    next_actions.append(f"set_or_fix:{key}")
     if config_too_open:
         next_actions.append("chmod_config_600")
     if ready_channels:
@@ -1942,7 +3043,7 @@ def waiting_for_boundary(payload, pending_count,
     """ready でも未反応が0件なら、初回送信を待つ形を返す。
 
     送る下書きが無いのに合成・テスト送信で確かめる形には
-    しない。実 boundary / deny が check で記録されるまで待ち、
+    しない。実 boundary / deny / unknown が check で記録されるまで待ち、
     出たら notify-draft で確認して承認を取る。pending_count が
     None (台帳を確認できない) のときは0件とは言わず None。
     明示した置き場はコマンドへ引き継ぎ、別の台帳へ打たせない
@@ -1973,7 +3074,7 @@ def maintenance_only_review(payload, pending_count, maintenance,
 
     保守のみの下書きは初回送信の対象へ自動では含めない。本人が
     含める (下書き確認→承認→1経路だけへ送信。反応コードと
-    再通知予定は無い) か、含めず実 boundary / deny を待つ
+    再通知予定は無い) か、含めず実 boundary / deny / unknown を待つ
     (合成・テスト送信はしない) かを選ぶ。保守記録を渡して
     おらず要対応か分からない・未反応がある・件数不明・ready
     でないときは None (未測定を要対応なしとは言わない)。
@@ -2050,6 +3151,8 @@ _DIAGNOSE_TEXT = {
         "loadable": "読める", "unloadable": "読めない",
         "too_open": "権限が広すぎる (0600 にする)",
         "ready": "送れる形", "not_ready": "まだ送れない",
+        "configured_ledger_broken":
+            "設定はそろっている (台帳を確認するまでは送れない)",
         "status": {"ok": "設定済み (形は正しい)",
                    "missing": "未設定", "empty": "空",
                    "invalid_shape": "形が違う",
@@ -2067,17 +3170,20 @@ _DIAGNOSE_TEXT = {
         "next": "次",
         "actions": {
             "fix_config": "設定ファイルを読める形に直す",
+            "inspect_ledger":
+                "台帳チェーンの不一致を確認する "
+                "(直るまで送信をしない)",
             "chmod_config_600": "設定ファイルの権限を0600にする",
             "run_notify_draft": "orina notify-draft で本文を確認する",
             "wait_for_boundary":
-                "実 boundary / deny が出るまで初回送信を待つ "
+                "実 boundary / deny / unknown が出るまで初回送信を待つ "
                 "(合成・テスト送信はしない)",
             "first_send_requires_owner_approval":
                 "初回送信は本人の承認後",
         },
-        "waiting": "未反応の boundary / deny は0件で、送る下書きは"
+        "waiting": "未反応の boundary / deny / unknown は0件で、送る下書きは"
                    "無い。合成・テスト送信はせず、実 boundary / "
-                   "deny が記録されるまで初回送信は待つ。観測は "
+                   "deny / unknown が記録されるまで初回送信は待つ。観測は "
                    "{check} で回す (定期実行を続け、取得先が "
                    "journal でなければ init / check で使った "
                    "--log 等を付ける)。出たら {draft} で本文を"
@@ -2089,11 +3195,11 @@ _DIAGNOSE_TEXT = {
                    "ready な1経路だけへ送る (反応コードは無く"
                    "react 不要、再通知の予定も無い)。"
                    "含めないなら合成・テスト送信はせず実 "
-                   "boundary / deny を待ち、観測は {check} で"
+                   "boundary / deny / unknown を待ち、観測は {check} で"
                    "続ける{unmeasured}",
         "maintenance_unmeasured": "。未測定の保守分類: "
                    "{categories} (要対応なしとは言わない)",
-        "pending_review": "未反応の boundary / deny が {count} 件"
+        "pending_review": "未反応の boundary / deny / unknown が {count} 件"
                           "ある。送る前に下書きを確認する "
                           "(確認のみで送信していない。実送信は"
                           "本人の承認後): {draft}",
@@ -2122,6 +3228,8 @@ _DIAGNOSE_TEXT = {
         "loadable": "loadable", "unloadable": "not loadable",
         "too_open": "permissions too open (use 0600)",
         "ready": "ready to send", "not_ready": "not ready",
+        "configured_ledger_broken":
+            "configured (cannot send until the ledger is checked)",
         "status": {"ok": "set (shape ok)", "missing": "not set",
                    "empty": "empty", "invalid_shape": "wrong shape",
                    "wrong_type": "not a string",
@@ -2140,19 +3248,22 @@ _DIAGNOSE_TEXT = {
         "next": "Next",
         "actions": {
             "fix_config": "make the config file loadable",
+            "inspect_ledger":
+                "inspect the ledger chain mismatch "
+                "(do not send until fixed)",
             "chmod_config_600": "set config file permissions to 0600",
             "run_notify_draft": "review the text with "
                                 "orina notify-draft",
             "wait_for_boundary":
-                "wait for a real boundary / deny before the "
+                "wait for a real boundary / deny / unknown before the "
                 "first send (no synthetic or test send)",
             "first_send_requires_owner_approval":
                 "the first send waits for the owner's approval",
         },
-        "waiting": "No unreacted boundary / deny, so there is no "
+        "waiting": "No unreacted boundary / deny / unknown, so there is no "
                    "draft to send. Do not send a synthetic or test "
                    "message; the first send waits until a real "
-                   "boundary / deny is recorded. Keep observing "
+                   "boundary / deny / unknown is recorded. Keep observing "
                    "with {check} (keep the scheduled runs going; "
                    "if the source is not the journal, add the "
                    "--log etc. used for init / check). When one "
@@ -2168,12 +3279,12 @@ _DIAGNOSE_TEXT = {
                    "only one ready channel (no reaction code, "
                    "so no react, and no reminder is scheduled); "
                    "to exclude it, send no synthetic or test "
-                   "message, wait for a real boundary / deny, "
+                   "message, wait for a real boundary / deny / unknown, "
                    "and keep observing with {check}{unmeasured}",
         "maintenance_unmeasured": ". Unmeasured maintenance "
                    "categories: {categories} (not the same as "
                    "no attention needed)",
-        "pending_review": "{count} unreacted boundary / deny "
+        "pending_review": "{count} unreacted boundary / deny / unknown "
                           "finding(s). Review the draft before "
                           "sending (review only; nothing is sent "
                           "here and the real send waits for the "
@@ -2223,9 +3334,16 @@ def render_delivery_diagnosis(payload, lang="ja"):
             continue
         entry = payload["channels"][chan]
         label = "Discord" if chan == "discord" else "LINE"
-        lines.append(
-            f"{label}: "
-            f"{text['ready'] if entry['ready'] else text['not_ready']}")
+        ledger_broken = not (payload.get("ledger") or {}).get(
+            "ok", True)
+        if entry["ready"] and ledger_broken:
+            # 設定のそろいだけを示し、送信可能とは言わない
+            state = text["configured_ledger_broken"]
+        elif entry["ready"]:
+            state = text["ready"]
+        else:
+            state = text["not_ready"]
+        lines.append(f"{label}: {state}")
         for key, field in entry["fields"].items():
             line = (f"  {key}: {text['status'][field['status']]}"
                     f" ({text['source'][field['source']]})")
@@ -2234,7 +3352,8 @@ def render_delivery_diagnosis(payload, lang="ja"):
             if field["env_empty_ignored"]:
                 line += f" / {text['env_empty']}"
             lines.append(line)
-    if payload.get("both_channels_ready"):
+    if (payload.get("both_channels_ready")
+            and (payload.get("ledger") or {}).get("ok", True)):
         lines.append(text["both_ready"])
     for action in payload["next_actions"]:
         if action.startswith("set_or_fix:"):
@@ -2247,6 +3366,11 @@ def render_delivery_diagnosis(payload, lang="ja"):
             command = (payload.get("chmod_command")
                        or text["chmod_placeholder"])
             rendered = f"{text['actions'][action]} ({command})"
+        elif action == "inspect_ledger":
+            command = (payload.get("ledger") or {}).get(
+                "verify_command")
+            rendered = text["actions"][action] + (
+                f" ({command})" if command else "")
         else:
             rendered = text["actions"][action]
         lines.append(f"{text['next']}: {rendered}")

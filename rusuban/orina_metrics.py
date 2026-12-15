@@ -106,13 +106,7 @@ def record_patrol_timing(ledger_path, timing, *, now=None) -> str:
     # 固定失敗は成功にしない (差し替え済みの新記録は残る)。
     # 保存先は例外文に出さない
     try:
-        dir_fd = os.open(
-            os.path.dirname(path),
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        ledger.fsync_directory(os.path.dirname(path))
     except OSError:
         raise OSError("直近巡回の記録先を固定できない") from None
     return path
@@ -125,13 +119,17 @@ def load_patrol_timing(ledger_path):
     """
     path = patrol_last_path(ledger_path)
     try:
-        with open(path, encoding="utf-8") as f:
-            payload = json.load(f)
-    except FileNotFoundError:
-        return None
+        # 素の open だと FIFO・デバイスへ差し替えられた置き場で
+        # 書き手待ちのまま止まり、巨大ファイルは上限なく入る。
+        # guardian の通常ファイル確認＋64MiB上限つき読みへ寄せる
+        # (無い場合は _MISSING、壊れたリンクは形の壊れ)
+        payload = guardian._load_json_store(
+            path, "直近巡回の記録が壊れている")
     except (OSError, ValueError) as exc:
         raise MetricsError(
             "直近巡回の記録が読めないため指標を作らない") from exc
+    if payload is guardian._MISSING:
+        return None
     try:
         if not isinstance(payload, dict):
             raise ValueError("dict でない")
@@ -154,7 +152,7 @@ def _count(value, name):
 
 
 def _reactions(rows):
-    """guardian boundary 観測への反応を task_id ごとの最新申告で数える。
+    """boundary 観測 (SSH・巡回) への反応を最新申告で数える。
 
     weekly の誤報率と同じ物差し。対応する boundary が無い反応と
     allow / deny への反応は数えない。誤報率 (ok の割合) は反応が
@@ -168,7 +166,8 @@ def _reactions(rows):
         task_id = row.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             continue
-        if row.get("action") == guardian.ACTION \
+        if row.get("action") in (guardian.ACTION,
+                                 orina_patrol.ACTION) \
                 and row.get("decision") == policy.BOUNDARY:
             boundary.add(task_id)
         elif row.get("action") == feedback.FEEDBACK_ACTION \
@@ -184,10 +183,10 @@ def _reactions(rows):
         "by_result": counts,
         "false_positive_rate": (
             counts["ok"] / reacted
-            if reacted >= feedback.MIN_RATE_SAMPLE else None),
-        "min_sample": feedback.MIN_RATE_SAMPLE,
+            if reacted >= guardian.MIN_RATE_SAMPLE else None),
+        "min_sample": guardian.MIN_RATE_SAMPLE,
         "needed_for_rate": max(
-            0, feedback.MIN_RATE_SAMPLE - reacted),
+            0, guardian.MIN_RATE_SAMPLE - reacted),
     }
 
 
@@ -372,7 +371,9 @@ _REMEDIATION_READY_ORDER = (
 _ACCEPTANCE_CANDIDATE_RULES = frozenset({"R-ORINA-RESTORE-DUE-SOON"})
 # 承認提示に使える直近巡回の鮮度。巡回は毎時が既定なので、
 # 1回分の遅れ・欠落までは許し、2時間を超えたら古いとして
-# 提示しない。巡回時刻が無い・未来・読めない場合も提示しない。
+# 提示しない。巡回時刻が無い・読めない場合も提示しない。
+# 未来は台帳の時計ずれ許容 (ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
+# の範囲内だけ、時計が進んでいた巡回として提示可にする。
 APPROVAL_PATROL_MAX_AGE_HOURS = 2
 _TRIAGE_BUCKETS = (
     "remediation_ready", "owner_decision", "acceptance_candidate")
@@ -382,8 +383,11 @@ def _approval_freshness(now, patrol_measured_at):
     """承認提示に使える巡回鮮度を判定する (読み取りのみ)。
 
     直近巡回が APPROVAL_PATROL_MAX_AGE_HOURS 以内のときだけ
-    presentable。古い・未測定・未来・読めない時刻では提示せず、
-    先に巡回で読み直す。ここでは巡回も提示も実行しない。
+    presentable。古い・未測定・許容を超える未来・読めない時刻
+    では提示せず、先に巡回で読み直す。許容内の未来は、巡回時に
+    時計が進んでいて補正された場合として提示可にするが、提示
+    期限は巡回時刻+上限ではなく今+上限にし、ずれの分だけ期限を
+    延ばさない。ここでは巡回も提示も実行しない。
     """
     out = {
         "max_age_hours": APPROVAL_PATROL_MAX_AGE_HOURS,
@@ -393,6 +397,9 @@ def _approval_freshness(now, patrol_measured_at):
         "presentable": False,
         "presentable_until": None,
         "do_not_present_if_stale": True,
+        "clock_skew_tolerance_seconds":
+            ledger.CLOCK_SKEW_TOLERANCE_SECONDS,
+        "within_clock_skew": False,
     }
     if now is None or not isinstance(patrol_measured_at, str):
         return out
@@ -406,12 +413,24 @@ def _approval_freshness(now, patrol_measured_at):
     out["patrol_age_seconds"] = age
     if age >= 0:
         # この承認文が使える期限。過ぎたら文面を使い回さず、
-        # 巡回で読み直して提示し直す (未来・未測定では出さない)
+        # 巡回で読み直して提示し直す (許容超未来・未測定では
+        # 出さない)
         out["presentable_until"] = (
             measured + timedelta(
                 hours=APPROVAL_PATROL_MAX_AGE_HOURS)).isoformat()
     if age < 0:
-        out["status"] = "future"
+        if age >= -ledger.CLOCK_SKEW_TOLERANCE_SECONDS:
+            # 時計が進んだ状態で記録され補正された巡回。実経過は
+            # ずれの分だけなので鮮度内だが、期限は今+上限までとし
+            # 巡回時刻+上限へ延ばさない (実巡回時刻+上限の最悪値)
+            out["status"] = "fresh"
+            out["presentable"] = True
+            out["within_clock_skew"] = True
+            out["presentable_until"] = (
+                now + timedelta(
+                    hours=APPROVAL_PATROL_MAX_AGE_HOURS)).isoformat()
+        else:
+            out["status"] = "future"
     elif age <= APPROVAL_PATROL_MAX_AGE_HOURS * 3600:
         out["status"] = "fresh"
         out["presentable"] = True
@@ -423,9 +442,10 @@ def _approval_freshness(now, patrol_measured_at):
 def _approval_draft(rule, count, freshness):
     """鮮度内で提示可のときだけ、その1分類だけの承認文を返す。
 
-    残りの分類名・件数は文面に含めない。鮮度切れ・未測定・未来
-    では None (承認文を出さず、先に巡回で読み直す)。文面を出す
-    だけで提示・送信・実行はしない。実行は本人の承認後。
+    残りの分類名・件数は文面に含めない。鮮度切れ・未測定・
+    許容を超える未来では None (承認文を出さず、先に巡回で
+    読み直す)。文面を出すだけで提示・送信・実行はしない。
+    実行は本人の承認後。
     """
     if not freshness.get("presentable"):
         return None
@@ -433,8 +453,10 @@ def _approval_draft(rule, count, freshness):
     age = freshness.get("patrol_age_seconds")
     remaining = None
     if isinstance(age, int):
+        # 許容内の未来 (age<0) でも残りは上限までで、ずれの分
+        # だけ増やさない (presentable_until=今+上限と揃える)
         remaining = max(
-            0, APPROVAL_PATROL_MAX_AGE_HOURS * 3600 - age)
+            0, APPROVAL_PATROL_MAX_AGE_HOURS * 3600 - max(0, age))
     return {
         "rule_id": rule,
         "count": count,
@@ -464,7 +486,9 @@ def _approval_draft(rule, count, freshness):
 
 
 def _pending_triage(pending, *, now=None, patrol_measured_at=None,
-                    reread_command="orina patrol"):
+                    reread_command="orina patrol",
+                    draft_command="orina notify-draft",
+                    react_command="orina react"):
     """未対処を分類ごとに3区分へ分け、次の承認提示1件を出す。
 
     次に提示するのは対処準備済みの先頭分類だけで、残りは同じ
@@ -477,7 +501,11 @@ def _pending_triage(pending, *, now=None, patrol_measured_at=None,
                for name in _TRIAGE_BUCKETS}
     for item in pending:
         rule = item.get("rule_id") or "R-UNKNOWN"
-        if item.get("action") == orina_patrol.ACTION \
+        # 判定不明はルール名が対処準備済みでも承認提示へ回さず
+        # 本人判断待ちに倒す (判定が読めない分に対処を結び付けない)
+        if item.get("verdict") == orina_notify.UNKNOWN_VERDICT:
+            bucket = "owner_decision"
+        elif item.get("action") == orina_patrol.ACTION \
                 and rule in _REMEDIATION_READY_ORDER:
             bucket = "remediation_ready"
         elif item.get("action") == orina_patrol.ACTION \
@@ -520,10 +548,27 @@ def _pending_triage(pending, *, now=None, patrol_measured_at=None,
                 "executed": False,
             }
             break
+    # 対処承認の提示が無くても (SSH boundary のみ等)、未反応への
+    # 反応が次の一手であることを切らさない。反応コードはここへ
+    # 写さず、下書き確認の1コマンドだけを出す (送信しない)。
+    reaction_next_step = None
+    if pending:
+        reaction_next_step = {
+            "count": len(pending),
+            "command": draft_command,
+            # 明示した置き場では素の react が既定台帳を見て止まる
+            # ため、反応コマンドも同じ置き場を引き継ぐ形で出す
+            "react_command": react_command,
+            "only_next_command": True,
+            "reaction_recorded": False,
+            "sent": False,
+            "executed": False,
+        }
     return {
         "total": len(pending),
         "buckets": buckets,
         "next_approval": next_approval,
+        "reaction_next_step": reaction_next_step,
     }
 
 
@@ -603,6 +648,14 @@ def _triage_lines(triage, lang):
                 " acceptance decision comes first)")
         else:
             lines.append("Next single approval to present: none")
+        step = triage.get("reaction_next_step")
+        if step:
+            lines.append(
+                f"React to the {step['count']} unreacted finding(s):"
+                f" check the 8-character codes with {step['command']}"
+                f" and run {step.get('react_command') or 'orina react'}"
+                " <code> ok|fix|stop for each"
+                " (draft only; nothing is sent)")
         return lines
     lines = ["仕分け: " + " / ".join(parts)]
     if nxt:
@@ -635,6 +688,13 @@ def _triage_lines(triage, lang):
             " (対処準備済みが無く、本人判断・受け入れ判断が先)")
     else:
         lines.append("次に承認提示する1件: なし")
+    step = triage.get("reaction_next_step")
+    if step:
+        lines.append(
+            f"未反応{step['count']}件への反応: {step['command']} で"
+            "8字コードを確認し、1件ずつ "
+            f"{step.get('react_command') or 'orina react'} <コード>"
+            " ok|fix|stop を打つ (下書きのみ。送信していない)")
     return lines
 
 
@@ -675,7 +735,9 @@ def _reconciliation_line(recon, lang):
 
 def build_snapshot(rows, *, now, patrol_steps=None, drill=None,
                    lynis=None, atomic_red_team=None,
-                   reread_command="orina patrol") -> dict:
+                   reread_command="orina patrol",
+                   draft_command="orina notify-draft",
+                   react_command="orina react") -> dict:
     """定点観測スナップショットを返す。now は tz つき datetime。
 
     rows は台帳行 (実データ)。patrol_steps は patrol() の戻り値か
@@ -688,7 +750,7 @@ def build_snapshot(rows, *, now, patrol_steps=None, drill=None,
     age = orina_notify.pending_age_summary(pending, now)
     by_verdict = {
         verdict: age[verdict]["count"]
-        for verdict in (policy.BOUNDARY, policy.DENY)}
+        for verdict in orina_notify.PENDING_VERDICTS}
     coverage = _coverage(patrol_steps)
     return {
         "as_of": now.isoformat(timespec="seconds"),
@@ -702,7 +764,9 @@ def build_snapshot(rows, *, now, patrol_steps=None, drill=None,
                 patrol_measured_at=(
                     coverage.get("measured_at")
                     if coverage else None),
-                reread_command=reread_command),
+                reread_command=reread_command,
+                draft_command=draft_command,
+                react_command=react_command),
             "oldest_pending_age_days": age["oldest_age_days"],
             "pending_unknown_time": age["unknown_time"],
             "reactions": _reactions(rows),
@@ -718,7 +782,9 @@ def build_snapshot(rows, *, now, patrol_steps=None, drill=None,
 
 def snapshot_from_ledger(path=ledger.DEFAULT_LEDGER, *, now=None,
                          drill=None,
-                         reread_command="orina patrol") -> dict:
+                         reread_command="orina patrol",
+                         draft_command="orina notify-draft",
+                         react_command="orina react") -> dict:
     """検証済みの台帳行だけからスナップショットを作る (読み取りのみ)。
 
     チェーンが切れている間は信頼できない行から集計せず止める。
@@ -737,7 +803,9 @@ def snapshot_from_ledger(path=ledger.DEFAULT_LEDGER, *, now=None,
     snapshot = build_snapshot(
         rows, now=now, drill=drill,
         patrol_steps=load_patrol_timing(path),
-        reread_command=reread_command)
+        reread_command=reread_command,
+        draft_command=draft_command,
+        react_command=react_command)
     snapshot["ledger_rows"] = len(rows)
     snapshot["read_only"] = True
     snapshot["sent"] = False
@@ -761,7 +829,9 @@ def render_text(snapshot: dict, lang: str = "ja") -> str:
         f"Orina 効果指標 ({snapshot['as_of']})",
         f"未対処の所見: {real['pending_findings']}件"
         f" (boundary {real['pending_by_verdict'][policy.BOUNDARY]}件 /"
-        f" deny {real['pending_by_verdict'][policy.DENY]}件)",
+        f" deny {real['pending_by_verdict'][policy.DENY]}件 /"
+        f" unknown "
+        f"{real['pending_by_verdict'].get('unknown', 0)}件)",
     ]
     recon = _reconciliation_line(
         real.get("pending_reconciliation"), "ja")
@@ -831,7 +901,8 @@ def _render_text_en(snapshot: dict) -> str:
         f"Orina effectiveness metrics ({snapshot['as_of']})",
         f"Unaddressed findings: {real['pending_findings']}"
         f" (boundary {real['pending_by_verdict'][policy.BOUNDARY]} /"
-        f" deny {real['pending_by_verdict'][policy.DENY]})",
+        f" deny {real['pending_by_verdict'][policy.DENY]} /"
+        f" unknown {real['pending_by_verdict'].get('unknown', 0)})",
     ]
     recon = _reconciliation_line(
         real.get("pending_reconciliation"), "en")

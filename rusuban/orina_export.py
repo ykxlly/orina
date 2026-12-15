@@ -13,7 +13,9 @@ allow は未ラベル (空欄) で、正常として数えない。反応が10�
 未満の間は率を出さない運用は測定側 (ノートブック) の約束。
 
 台帳チェーンが壊れている場合と、集計行の形が崩れている場合は
-部分的な CSV を作らず止める (fail-closed)。書き出し先への
+部分的な CSV を作らず止める (fail-closed)。deny と判定不明の
+観測が混ざった場合も全体を止め、分類と件数だけを出す
+(生の判定文字列は出さない)。書き出し先への
 配置 (Drive 等) と外部送信はここではしない。本人の承認後。
 """
 from __future__ import annotations
@@ -75,6 +77,17 @@ def feature_rows(rows) -> list:
                 and task_id \
                 and row.get("result") in feedback.REACTIONS:
             reactions[task_id] = row["result"]
+    # deny / 判定不明は特徴量の物差し (allow / boundary) の外。
+    # 一部だけ落とすと集計が偏るため全体を止め、分類と件数だけ出す
+    deny = sum(1 for row in observations
+               if row.get("decision") == policy.DENY)
+    unknown = sum(1 for row in observations
+                  if row.get("decision") not in (
+                      policy.ALLOW, policy.BOUNDARY, policy.DENY))
+    if deny or unknown:
+        raise ExportError(
+            f"判定が deny {deny} 件・判定不明 {unknown} 件の観測が"
+            "あるため書き出さない (部分CSVは作らない)")
     out = []
     for row in observations:
         detail = row.get("detail")
@@ -163,9 +176,19 @@ def export_from_ledger(path: str) -> tuple:
 
 
 def write_csv(path: str, text: str) -> None:
-    """0600 で書く。既存ファイルは上書きしない。"""
+    """0600 で書く。既存ファイルは上書きしない。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    固定に失敗したら成功にしない (書き出し先は例外文に出さない)。
+    """
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError("CSV書き出し先を固定できない") from None
