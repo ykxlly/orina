@@ -7,8 +7,10 @@ import pathlib
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
-from rusuban import orina_cli, orina_revocation as rev
+from rusuban import guardian, ledger, orina_cli, policy
+from rusuban import orina_revocation as rev
 
 
 def entry(**over):
@@ -211,9 +213,11 @@ class RevocationTest(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(inventory(*rows[:2]), f)
             out = io.StringIO()
-            code = orina_cli.main(
-                ["revocation-check", "--file", path, "--json"],
-                out=out)
+            with mock.patch.object(rev, "_today_date",
+                                   return_value=as_of):
+                code = orina_cli.main(
+                    ["revocation-check", "--file", path, "--json"],
+                    out=out)
             self.assertEqual(code, 0)
             payload = json.loads(out.getvalue())
             self.assertEqual(
@@ -518,6 +522,25 @@ class RevocationTest(unittest.TestCase):
             with self.assertRaises(rev.InventoryError):
                 rev.load(path)
 
+    def test_load_rejects_fifo_and_broken_link(self):
+        # 合成のみ。置き場が FIFO へ差し替えられると素の open は
+        # 書き手待ちで止まる (修正前は3秒で戻らないことを実測)。
+        # 壊れたリンクも即 InventoryError、通常ファイルは読める。
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "fifo.json")
+            os.mkfifo(fifo)
+            with self.assertRaises(rev.InventoryError):
+                rev.load(fifo)
+            broken = os.path.join(tmp, "broken.json")
+            os.symlink(os.path.join(tmp, "missing.json"), broken)
+            with self.assertRaises(rev.InventoryError):
+                rev.load(broken)
+            path = os.path.join(tmp, "inv.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(inventory(entry()), f)
+            self.assertEqual(rev.load(path)["entries"][0]["kind"],
+                             "password")
+
     def test_cli_template_and_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "inv.json")
@@ -554,6 +577,299 @@ class RevocationTest(unittest.TestCase):
             self.assertEqual(verify["advances_to"],
                              "remaining_head")
             self.assertFalse(verify["writes_file"])
+
+
+
+    def test_write_template_fsyncs_file_then_parent_dir(self):
+        # 本体 fsync だけでは新規ファイルのディレクトリ登録が
+        # クラッシュで消えうる。親固定の失敗は成功にしない
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.json")
+            events, real = [], os.fsync
+            def recording(fd):
+                kind = ("dir" if stat.S_ISDIR(os.fstat(fd).st_mode)
+                        else "file")
+                events.append(f"fsync:{kind}")
+                return real(fd)
+            with mock.patch.object(os, "fsync", recording):
+                rev.write_template(path)
+            self.assertEqual(events, ["fsync:file", "fsync:dir"])
+            path2 = os.path.join(d, "t2.json")
+            calls = [0]
+            def failing_dir(fd):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("boom " + path2)
+                return real(fd)
+            with mock.patch.object(os, "fsync", failing_dir):
+                with self.assertRaises(OSError) as ctx:
+                    rev.write_template(path2)
+            self.assertNotIn(path2, str(ctx.exception))
+            self.assertTrue(os.path.exists(path2))
+
+
+
+    def test_default_as_of_uses_later_of_jst_and_device_date(self):
+        utc = datetime.timezone.utc
+        self.assertEqual(
+            rev._today_date(datetime.datetime(2026, 12, 11, 15, 30,
+                                            tzinfo=utc)),
+            datetime.date(2026, 12, 12))
+
+        # UTC+14では現地2026-12-12 01:00でもJSTは12-11 20:00。
+        # 現地当日の日付入力を未来扱いにしない。
+        plus14 = datetime.timezone(datetime.timedelta(hours=14))
+        self.assertEqual(
+            rev._today_date(datetime.datetime(
+                2026, 12, 12, 1, 0, tzinfo=plus14)),
+            datetime.date(2026, 12, 12))
+        # JST 2026-12-12基準でちょうど90日は古いと言わない
+        data = inventory(entry(last_reviewed="2026-09-13"))
+        with mock.patch.object(
+                rev, "_today_date",
+                return_value=datetime.date(2026, 12, 12)):
+            self.assertEqual(rev.summarize(data)["stale_review"], 0)
+            nxt = rev.next_review(data)
+            self.assertEqual(nxt["next_review"]["days_until"], 0)
+
+    def test_cli_template_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも revocation-template が雛形を作らず、
+        # 設定を引き継いだ verify を先に出す (相対指定も同じ)
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                        "synthetic", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら雛形を作れる
+                ok_out = os.path.join(tmp, "ok.json")
+                code, out, err = run(
+                    ["revocation-template", "--out", ok_out])
+                self.assertEqual(code, 0, err)
+                self.assertTrue(os.path.exists(ok_out))
+                code, out, err = run(["revocation-template", "--json"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(
+                    len(json.loads(out)["entries"]), 3)
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for i, (argv, verify_tail) in enumerate((
+                        (["revocation-template"], "orina verify"),
+                        (["revocation-template", "--json"],
+                         "orina verify"),
+                        (["revocation-template", "--out",
+                          os.path.join(tmp, "no1.json")],
+                         "orina verify"),
+                        (["revocation-template", "--out",
+                          os.path.join(tmp, "no2.json"), "--json"],
+                         "orina verify"),
+                        (["--config", config_path,
+                          "revocation-template", "--out",
+                          os.path.join(tmp, "no3.json")],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "revocation-template",
+                          "--json"],
+                         f"orina --ledger {custom} verify"))):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("example-", "revocation-check",
+                                 "雛形を書いた"):
+                        self.assertNotIn(word, err, argv)
+                    for name in ("no1.json", "no2.json", "no3.json"):
+                        self.assertFalse(
+                            os.path.exists(os.path.join(tmp, name)))
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                rel_out = os.path.join(sub, "no.json")
+                code, out, err = run(
+                    ["--config", rel_config, "revocation-template",
+                     "--out", rel_out])
+                self.assertEqual((code, out), (1, ""))
+                self.assertFalse(os.path.exists(rel_out))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
+
+
+    def test_cli_check_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも revocation-check が失効チェックリストを
+        # 確定として出さず、設定を引き継いだ verify を先に出す
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                        "synthetic", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+                inv_path = os.path.join(tmp, "inventory.json")
+                with open(inv_path, "w", encoding="utf-8") as f:
+                    json.dump(rev.template(), f)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常ならチェックリストを出せる
+                code, out, err = run(
+                    ["revocation-check", "--file", inv_path, "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(payload["entries"], 3)
+                self.assertIn("checklist", payload)
+                code, out, err = run(
+                    ["revocation-check", "--file", inv_path])
+                self.assertEqual(code, 0, err)
+                self.assertIn("検証のみ", out)
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger,
+                             inv_path):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for argv, verify_tail in (
+                        (["revocation-check", "--file", inv_path],
+                         "orina verify"),
+                        (["revocation-check", "--file", inv_path,
+                          "--json"], "orina verify"),
+                        (["--config", config_path,
+                          "revocation-check", "--file", inv_path,
+                          "--json"],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "revocation-check",
+                          "--file", inv_path],
+                         f"orina --ledger {custom} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("example-", "checklist",
+                                 "検証のみ"):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "revocation-check",
+                     "--file", inv_path, "--json"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
+
 
 
 if __name__ == "__main__":

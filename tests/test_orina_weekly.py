@@ -12,9 +12,11 @@ import unittest
 from datetime import datetime, timedelta, timezone
 
 from rusuban import (feedback, guardian, ledger, orina_cli,
-                     orina_incident_drill, orina_notify, orina_patrol,
+                     orina_dashboard, orina_incident_drill,
+                     orina_metrics, orina_notify, orina_patrol,
                      orina_restore_record)
 from rusuban import orina_weekly
+from rusuban.policy import Decision
 
 JST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 12, 11, 2, 33, tzinfo=JST)
@@ -88,8 +90,42 @@ class OrinaWeeklyTest(unittest.TestCase):
                          ["R-GUARDIAN-BURST", "R-ORINA-LEDGER-BROKEN"])
         self.assertEqual(payload["pending"], 2)
         self.assertIn("週次サマリ", payload["summary"])
-        self.assertIn("未反応の boundary / deny: 2件", payload["summary"])
+        self.assertIn("未反応の boundary / deny / unknown: 2件", payload["summary"])
         self.assertIn("対処は承認後", payload["summary"])
+
+    def test_unknown_verdict_in_heading_counts(self):
+        # 判定不明は観測数に入るため、見出しの内訳 (allow /
+        # boundary / deny / unknown) の合計と前期間差も同じ
+        # 物差しで出す。判定不明だけの週も変化として出す。
+        rows = [
+            _row(guardian.ACTION, "allow", "R-GUARDIAN-KNOWN", "a1", 1),
+            _row(orina_patrol.ACTION, "boundary",
+                 "R-ORINA-SECRET-PERMS", "p1", 1),
+            _row(orina_patrol.ACTION, "odd", "R-TEST", "u1", 1),
+            _row(orina_patrol.ACTION, None, "R-TEST", "u2", 10),
+        ]
+        for lang, heading in (
+                ("ja", "観測3件 (allow 1 / boundary 1 / deny 0 "
+                       "/ unknown 1)"),
+                ("en", "3 observations (allow 1 / boundary 1 / "
+                       "deny 0 / unknown 1)")):
+            payload = orina_weekly.build_summary(
+                rows, now=NOW, lang=lang)
+            self.assertEqual(payload["observations"], 3)
+            self.assertEqual(payload["unknown"], 1)
+            self.assertEqual(
+                payload["allow"] + payload["boundary"]
+                + payload["deny"] + payload["unknown"],
+                payload["observations"])
+            self.assertEqual(payload["delta"]["unknown"], 0)
+            self.assertIn(heading, payload["summary"])
+        only_unknown = orina_weekly.build_summary(
+            [_row(orina_patrol.ACTION, "odd", "R-TEST", "u1", 10),
+             _row(orina_patrol.ACTION, "odd", "R-TEST", "u2", 1)],
+            now=NOW)
+        self.assertTrue(only_unknown["changed"])
+        self.assertEqual(only_unknown["unknown"], 1)
+        self.assertIn("unknown 1", only_unknown["summary"])
 
     def test_reactions_and_rate_sample_guard(self):
         rows = []
@@ -102,18 +138,86 @@ class OrinaWeeklyTest(unittest.TestCase):
         self.assertEqual(payload["reactions"]["ok"], 3)
         self.assertIsNone(payload["false_positive"]["rate"])
         self.assertEqual(
-            payload["false_positive"]["needed_for_rate"], 7)
+            payload["false_positive"]["needed_for_rate"], 8)
         self.assertIn("誤報率は標本不足のため非表示 (反応3件 / "
-                      "下限10件、あと7件)", payload["summary"])
+                      "下限11件、あと8件)", payload["summary"])
         self.assertNotIn("誤報率: ", payload["summary"])
-        for i in range(3, 10):
+        for i in range(3, 11):
             rows.append(_row(guardian.ACTION, "boundary",
                              "R-GUARDIAN-BURST", f"g{i}", 1))
             rows.append(_row(feedback.FEEDBACK_ACTION, "allow",
                              "R-FEEDBACK", f"g{i}", 1, result="ok"))
         payload = orina_weekly.build_summary(rows, now=NOW)
         self.assertEqual(payload["false_positive"]["rate"], 1.0)
-        self.assertIn("誤報率: 1.000 (反応10件)", payload["summary"])
+        self.assertIn("誤報率: 1.000 (反応11件)", payload["summary"])
+
+    def test_rate_boundary_9_10_11_across_surfaces(self):
+        # 合成のみ。製品フローは反応10件超で誤報率を表示する
+        # ため、9件・10件は全表示面で非表示 (あと2件・1件)、
+        # 11件で初めて率が出る。report・weekly・dashboard
+        # (全期間と期間)・metrics で同じ物差しか確かめる。
+        def rows_for(total):
+            rows = []
+            for i in range(total):
+                result = ("ok" if i < 6 else
+                          "fix" if i < 9 else "stop")
+                rows.append(_row(guardian.ACTION, "boundary",
+                                 "R-GUARDIAN-BURST", f"g{i}", 1))
+                rows.append(_row(feedback.FEEDBACK_ACTION, "allow",
+                                 "R-FEEDBACK", f"g{i}", 1,
+                                 result=result))
+            return rows
+
+        for total, needed in ((9, 2), (10, 1)):
+            rows = rows_for(total)
+            report = guardian.false_positive_report(rows)
+            weekly = orina_weekly.build_summary(rows, now=NOW)
+            dashboard = orina_dashboard.build_dashboard(
+                rows, now=NOW)
+            metrics = orina_metrics.build_snapshot(rows, now=NOW)
+            self.assertEqual(report["reacted"], total)
+            self.assertIsNone(report["false_positive_rate"])
+            self.assertIsNone(weekly["false_positive"]["rate"])
+            self.assertEqual(
+                weekly["false_positive"]["needed_for_rate"], needed)
+            self.assertIn(
+                f"誤報率は標本不足のため非表示 (反応{total}件 / "
+                f"下限11件、あと{needed}件)", weekly["summary"])
+            self.assertIsNone(dashboard["false_positive"]["rate"])
+            self.assertEqual(
+                dashboard["false_positive"]["needed_for_rate"],
+                needed)
+            self.assertIsNone(
+                dashboard["period_false_positive"]["rate"])
+            self.assertIn(
+                f"誤報率: 標本不足のため非表示 (反応{total}件 / "
+                "下限11件)",
+                orina_dashboard.render_html(dashboard))
+            reactions = metrics["real"]["reactions"]
+            self.assertEqual(reactions["reacted"], total)
+            self.assertIsNone(reactions["false_positive_rate"])
+            self.assertEqual(reactions["needed_for_rate"], needed)
+
+        rows = rows_for(11)
+        report = guardian.false_positive_report(rows)
+        weekly = orina_weekly.build_summary(rows, now=NOW)
+        dashboard = orina_dashboard.build_dashboard(rows, now=NOW)
+        metrics = orina_metrics.build_snapshot(rows, now=NOW)
+        for rate in (report["false_positive_rate"],
+                     weekly["false_positive"]["rate"],
+                     dashboard["false_positive"]["rate"],
+                     dashboard["period_false_positive"]["rate"],
+                     metrics["real"]["reactions"]
+                     ["false_positive_rate"]):
+            self.assertAlmostEqual(rate, 6 / 11)
+        self.assertEqual(
+            weekly["false_positive"]["needed_for_rate"], 0)
+        self.assertIn("誤報率: 0.545 (反応11件)",
+                      weekly["summary"])
+        self.assertIn("誤報率: 0.545 (反応11件)",
+                      orina_dashboard.render_html(dashboard))
+        self.assertEqual(
+            metrics["real"]["reactions"]["needed_for_rate"], 0)
 
     def test_reactions_count_latest_boundary_only(self):
         # 同じ所見への再申告・訂正、対応する boundary が無い反応、
@@ -144,7 +248,7 @@ class OrinaWeeklyTest(unittest.TestCase):
         self.assertEqual(en["false_positive"],
                          payload["false_positive"])
         self.assertIn("False-positive rate not shown: too few "
-                      "reactions (1 of 10; 9 more needed)",
+                      "reactions (1 of 11; 10 more needed)",
                       en["summary"])
         en["summary"].encode("ascii")
 
@@ -197,8 +301,10 @@ class OrinaWeeklyTest(unittest.TestCase):
                          "unknown_time": 1},
             "deny": {"count": 1, "oldest_age_days": 3,
                      "unknown_time": 0},
+            "unknown": {"count": 0, "oldest_age_days": None,
+                        "unknown_time": 0},
             "unknown_time": 1, "oldest_age_days": 20})
-        self.assertIn("未反応の boundary / deny: 4件 "
+        self.assertIn("未反応の boundary / deny / unknown: 4件 "
                       "(最古の boundary は20日経過、"
                       "最古の deny は3日経過、"
                       "時刻不明1件分は実際は古い可能性がある)",
@@ -585,7 +691,7 @@ class OrinaWeeklyTest(unittest.TestCase):
             self.assertEqual(en[key], ja[key], key)
         en["summary"].encode("ascii")
         self.assertIn("Orina weekly summary", en["summary"])
-        self.assertIn("Unreacted boundary / deny: 0", en["summary"])
+        self.assertIn("Unreacted boundary / deny / unknown: 0", en["summary"])
         self.assertIn("too few reactions", en["summary"])
         self.assertIn("only after approval", en["summary"])
         for leaked in ("@everyone", "203.0.113.9", "admin"):
@@ -821,6 +927,183 @@ class OrinaWeeklyTest(unittest.TestCase):
         self.assertEqual(quiet["summary"], "")
         self.assertEqual(
             quiet["effectiveness_delta"]["pending"]["delta"], 0)
+
+
+    def test_clock_skew_within_tolerance_stays_counted(self):
+        # 時計が3分進んだ状態で書かれた行は、補正直後でも
+        # weekly・report・通知下書きから外れず、追記も止まらない。
+        # 許容 (5分) を超えた未来行は従来どおり止める。
+        real = datetime.now(JST).replace(microsecond=0)
+
+        def write(path, offset_minutes):
+            class FastClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return real + timedelta(minutes=offset_minutes)
+            original = ledger.datetime
+            ledger.datetime = FastClock
+            try:
+                return ledger.append(
+                    path, tier="t", source="s", actor="a",
+                    action=guardian.ACTION,
+                    decision=Decision("boundary", "R-TEST", "q", "r"),
+                    task_id="skew1")
+            finally:
+                ledger.datetime = original
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.jsonl")
+            first = write(path, 3)
+            self.assertTrue(ledger.verify(path)["ok"])
+            report = guardian.report(path)
+            self.assertEqual(
+                (report["observations"], report["boundary"],
+                 report["chain_ok"]), (1, 1, True))
+            weekly = orina_weekly.summary_from_ledger(path, now=real)
+            self.assertEqual(
+                (weekly["observations"], weekly["boundary"],
+                 weekly["future_rows"], weekly["pending"]),
+                (1, 1, 0, 1))
+            self.assertEqual(
+                weekly["pending_age"]["oldest_age_days"], 0)
+            draft = orina_notify.draft_from_ledger(path, now=real)
+            self.assertEqual(draft["pending"], 1)
+            second = ledger.append(
+                path, tier="t", source="s", actor="a",
+                action=guardian.ACTION,
+                decision=Decision("allow", "R-TEST", "q", "r"),
+                task_id="skew2")
+            # 補正後の追記は末尾時刻へ寄せ、巻き戻りで壊さない
+            self.assertEqual(second["ts"], first["ts"])
+            self.assertTrue(ledger.verify(path)["ok"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.jsonl")
+            write(path, 6)
+            self.assertFalse(ledger.verify(path)["ok"])
+            with self.assertRaises(orina_weekly.WeeklySummaryError):
+                orina_weekly.summary_from_ledger(path, now=real)
+
+    def test_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも weekly-summary がその正常さで
+        # 誤報率を確定表示せず、設定を引き継いだ verify を先に
+        # 出す (相対指定・既定設定の形でも同じ)
+        reactions = ["ok"] * 6 + ["fix"] * 3 + ["stop"] * 2
+
+        def seed(path):
+            for i, reaction in enumerate(reactions):
+                task_id = f"synthetic-{i}"
+                ledger.append(
+                    path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=Decision(
+                        "boundary", "R-GUARDIAN-BURST",
+                        "synthetic", "synthetic"),
+                    result="observed", task_id=task_id)
+                feedback.record_reaction(
+                    path, task_id=task_id, reaction=reaction)
+
+        def tamper(path):
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+            row = json.loads(lines[-1])
+            row["result"] = "tampered"
+            lines[-1] = json.dumps(
+                row, ensure_ascii=False) + "\n"
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(
+                    home, "ledger.jsonl")
+                seed(default_ledger)
+                custom = os.path.join(
+                    tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w",
+                          encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら反応11件・誤報率6/11が出る
+                code, out, err = run(
+                    ["weekly-summary", "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(
+                    payload["reactions"],
+                    {"ok": 6, "fix": 3, "stop": 2})
+                self.assertAlmostEqual(
+                    payload["false_positive"]["rate"], 6 / 11)
+
+                tamper(custom)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(
+                    ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom,
+                             default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+                for argv, verify_tail in (
+                        (["weekly-summary"], "orina verify"),
+                        (["weekly-summary", "--json"],
+                         "orina verify"),
+                        (["weekly-summary", "--lang", "en"],
+                         "orina verify"),
+                        (["--config", config_path,
+                          "weekly-summary"],
+                         f"orina --config {config_path} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail),
+                        err)
+                    for word in ("誤報率", "false_positive",
+                                 "0.545"):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"),
+                          "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w",
+                          encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "weekly-summary"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
 
 
 if __name__ == "__main__":
