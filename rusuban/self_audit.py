@@ -26,13 +26,15 @@ from __future__ import annotations
 import copy
 import json
 import os
-import threading
+import secrets
+import stat
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from . import feedback, ledger, policy
+from .identity import is_self_name, same_identity
 
 JST = timezone(timedelta(hours=9))
 GLOBAL = "*"                     # 全行動を対象にする厳格化のキー
@@ -43,9 +45,10 @@ DEFAULT_STATE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "data", "tightening.json")
 
-# エージェント自身による自己承認を名乗らせない予約名 (skills と同じ)
-_SELF_APPROVER_NAMES = frozenset(
-    {"rusuban", "bot", "agent", "ai-hayato", "self", "system"})
+# 状態ファイル全体の読み取り上限。これを超える状態は壊れている扱い。
+MAX_STATE_BYTES = 64 * 1024 * 1024
+
+# 自己名義の予約名判定は identity.is_self_name を共用する
 
 
 def _now() -> str:
@@ -351,9 +354,9 @@ def _check_human_approver(proposal: dict, approver: str) -> None:
     name = (approver or "").strip()
     if not name:
         raise PermissionError("緩和には人の承認者が必須")
-    if name.casefold() in _SELF_APPROVER_NAMES:
+    if is_self_name(name):
         raise PermissionError("エージェント自身による自己承認では緩和できない")
-    if name.casefold() == str(proposal.get("requested_by", "")).casefold():
+    if same_identity(name, proposal.get("requested_by", "")):
         raise PermissionError("提案者本人による承認では緩和できない")
 
 
@@ -395,9 +398,27 @@ def reject_relaxation(state: TighteningState, proposal_id: str, *,
 def save_state(state: TighteningState, path: str = DEFAULT_STATE) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    # 一時名が pid・スレッドID の予測可能な形だと、先回りで
+    # 置かれた symlink への書き込みで台帳等の別ファイルが
+    # 厳格化状態 JSON で上書きされ、os.replace で置き場
+    # 自体がその symlink に化ける。FIFO では止まる。推測
+    # できない名で排他作成し、既にあるものは開かない
+    tmp = None
+    fd = None
+    for _ in range(8):
+        candidate = f"{path}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(candidate,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            continue
+        tmp = candidate
+        break
+    if tmp is None:
+        raise OSError("厳格化状態の保存に失敗")
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state.to_dict(), f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
@@ -415,19 +436,47 @@ def save_state(state: TighteningState, path: str = DEFAULT_STATE) -> None:
     # したら成功にしない (差し替え自体は済んでいるため
     # 新しい厳格化状態は残る)。保存先は例外文に出さない
     try:
-        fd = os.open(parent,
-                     os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        ledger.fsync_directory(parent)
     except OSError:
         raise OSError("厳格化状態の保存先を固定できない") from None
 
 
 def load_state(path: str = DEFAULT_STATE) -> TighteningState:
     """無い場合は空。壊れている場合は例外 (黙って緩和扱いにしない)。"""
-    if not os.path.exists(path):
+    # FIFO・デバイス・ディレクトリへ差し替わった置き場は、素の
+    # open が書き手待ちで止まったり上限まで読み続けたりするため、
+    # 止まらない開き方をして開いた fd で通常ファイルか確かめ、
+    # 上限つきで読む。壊れたリンクは「まだ無い」と読み替えると
+    # 自動厳格化が静かに消えて allow が復活するため、そちらも
+    # 止める。保存先・中身は例外文に出さない
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise ValueError("厳格化状態の形式が壊れている") from None
         return TighteningState()
-    with open(path, encoding="utf-8") as f:
-        return TighteningState.from_dict(json.load(f))
+    except OSError:
+        raise ValueError("厳格化状態の形式が壊れている") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) \
+                or info.st_size > MAX_STATE_BYTES:
+            raise ValueError("厳格化状態の形式が壊れている")
+        chunks = []
+        remaining = MAX_STATE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        raise ValueError("厳格化状態の形式が壊れている") from None
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_STATE_BYTES:
+        raise ValueError("厳格化状態の形式が壊れている")
+    return TighteningState.from_dict(json.loads(raw.decode("utf-8")))

@@ -1,11 +1,12 @@
 import os
 import stat
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
-from rusuban import approval_cards, gate, ledger, policy
+from rusuban import approval_cards, gate, ledger, policy, policy
 
 JST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 12, 9, 19, 0, tzinfo=JST)
@@ -70,9 +71,65 @@ class ApprovalCardsTest(unittest.TestCase):
         self.assertEqual(first.id, second.id)
         self.assertEqual(len(self.cards.pending(now=NOW)), 1)
 
+    def test_duplicate_approved_returns_existing_no_new_card(self):
+        # 承認済み未消費があるとき request は新 pending を
+        # 重ねず既存承認を返す
+        first = self.request()
+        self.cards.approve(first.id, approver="owner", now=NOW)
+        second = self.request()
+        self.assertEqual(second.id, first.id)
+        self.assertEqual(second.status, "approved")
+        self.assertEqual(self.cards.pending(now=NOW), [])
+        self.assertEqual(
+            self.cards.summary(now=NOW)["counts"]["total"], 1)
+
+    def test_request_after_consumed_or_rejected_makes_new_pending(self):
+        consumed = self.request()
+        self.cards.approve(consumed.id, approver="owner", now=NOW)
+        self.cards.consume(consumed.id, send_op(),
+                           consumer="gate", now=NOW)
+        again = self.request()
+        self.assertNotEqual(again.id, consumed.id)
+        self.assertEqual(again.status, "pending")
+        self.cards.reject(again.id, approver="owner",
+                          reason="宛先が違う", now=NOW)
+        third = self.request()
+        self.assertNotIn(third.id, (consumed.id, again.id))
+        self.assertEqual(third.status, "pending")
+
+    def test_request_after_approved_expires_makes_new_pending(self):
+        first = self.request(ttl_seconds=60)
+        self.cards.approve(first.id, approver="owner", now=NOW)
+        later = NOW + timedelta(seconds=61)
+        # 期限切れ承認は approved_for でも返さず expired へ落とす
+        self.assertIsNone(self.cards.approved_for(send_op(), now=later))
+        self.assertEqual(self.cards.get(first.id).status, "expired")
+        second = self.request(now=later)
+        self.assertNotEqual(second.id, first.id)
+        self.assertEqual(second.status, "pending")
+
+    def test_request_blocked_while_effect_uncertain_held(self):
+        # effect_uncertain 保持中は request 経由でも同じ作用の
+        # 新カードを作れない (再発行停止の迂回防止)。外部確認で
+        # 解いた後は新規 pending を作れる
+        card = self.request()
+        self.cards.approve(card.id, approver="owner", now=NOW)
+        self.cards.consume(card.id, send_op(), consumer="gate", now=NOW)
+        self.cards.mark_effect_uncertain(
+            card.id, reason_class="timeout", now=NOW)
+        with self.assertRaises(PermissionError):
+            self.request()
+        self.assertEqual(self.cards.pending(now=NOW), [])
+        self.cards.resolve_effect_uncertain(
+            card.id, confirmed_by="owner", outcome="not_executed",
+            confirmation_reason="宛先側記録で未実行を確認", now=NOW)
+        again = self.request()
+        self.assertNotEqual(again.id, card.id)
+        self.assertEqual(again.status, "pending")
+
     def test_approve_records_only_and_does_not_execute(self):
         card = self.request()
-        approved = self.cards.approve(card.id, approver="hiroto", now=NOW)
+        approved = self.cards.approve(card.id, approver="owner", now=NOW)
         self.assertEqual(approved.status, "approved")
         self.assertFalse(approved.executed)
         self.assertEqual(self.cards.pending(now=NOW), [])
@@ -80,34 +137,56 @@ class ApprovalCardsTest(unittest.TestCase):
     def test_self_and_requester_cannot_approve(self):
         card = self.cards.request(
             send_op(), summary="案内", reason="依頼のため",
-            requested_by="hiroto", now=NOW)
-        for name in ("hiroto", "rusuban", "agent", ""):
+            requested_by="owner", now=NOW)
+        for name in ("owner", "rusuban", "agent", ""):
             with self.assertRaises(PermissionError):
                 self.cards.approve(card.id, approver=name, now=NOW)
+        self.assertEqual(self.cards.get(card.id).status, "pending")
+
+    def test_self_name_variants_cannot_approve(self):
+        # 製品名そのもの・全角・区切り違い・役割名でも自己承認に
+        # ならない。依頼者名の表記ゆれも同じ人として止める
+        card = self.cards.request(
+            send_op(), summary="案内", reason="依頼のため",
+            requested_by="tanaka", now=NOW)
+        for name in ("orina", "orin", "ａｇｅｎｔ", "ai_hayato",
+                     "admin", "Ｔａｎａｋａ"):
+            with self.assertRaises(PermissionError, msg=name):
+                self.cards.approve(card.id, approver=name, now=NOW)
+        self.assertEqual(self.cards.get(card.id).status, "pending")
+        approved = self.cards.approve(
+            card.id, approver="owner", now=NOW)
+        self.assertEqual(approved.status, "approved")
+
+    def test_non_string_reason_does_not_mutate_card(self):
+        card = self.request()
+        with self.assertRaises(ValueError):
+            self.cards.approve(card.id, approver="owner",
+                               reason=123, now=NOW)
         self.assertEqual(self.cards.get(card.id).status, "pending")
 
     def test_reject_requires_reason(self):
         card = self.request()
         with self.assertRaises(ValueError):
-            self.cards.reject(card.id, approver="hiroto", reason="",
+            self.cards.reject(card.id, approver="owner", reason="",
                               now=NOW)
-        rejected = self.cards.reject(card.id, approver="hiroto",
+        rejected = self.cards.reject(card.id, approver="owner",
                                      reason="宛先が違う", now=NOW)
         self.assertEqual(rejected.status, "rejected")
         with self.assertRaises(ValueError):  # 判断済みは再判断できない
-            self.cards.approve(card.id, approver="hiroto", now=NOW)
+            self.cards.approve(card.id, approver="owner", now=NOW)
 
     def test_expired_card_cannot_be_decided(self):
         card = self.request(ttl_seconds=60)
         later = NOW + timedelta(seconds=61)
         with self.assertRaises(ValueError):
-            self.cards.approve(card.id, approver="hiroto", now=later)
+            self.cards.approve(card.id, approver="owner", now=later)
         self.assertEqual(self.cards.get(card.id).status, "expired")
         self.assertEqual(self.cards.pending(now=later), [])
 
     def test_consume_binds_to_exact_operation_once(self):
         card = self.request()
-        self.cards.approve(card.id, approver="hiroto", now=NOW)
+        self.cards.approve(card.id, approver="owner", now=NOW)
         # 宛先や内容が変わった操作には使えない
         with self.assertRaises(PermissionError):
             self.cards.consume(card.id, send_op(target="user-2"),
@@ -123,12 +202,43 @@ class ApprovalCardsTest(unittest.TestCase):
             self.cards.consume(card.id, send_op(),
                                consumer="gate", now=NOW)
 
+    def test_consume_revalidates_approval_provenance(self):
+        # 保存先を手で書き換えた承認済みカードは _decide を
+        # 通っていない。自己承認・未来日付の判断・表示欄の
+        # 食い違いは、ダイジェストが合っていても消費で止める
+        tampers = (
+            ("decided_by", "rusuban"),      # 依頼者自身の承認
+            ("decided_by", "orina"),        # 製品名義の自己承認
+            ("decided_at", "2026-12-09T20:00:00+09:00"),  # 未来
+            ("decided_at", "2026-12-09T19:00:00"),         # 時刻帯なし
+            ("destination", "user-2"),      # 表示と実行対象の不一致
+            ("summary", " "),               # 空の要約
+        )
+        for field, value in tampers:
+            with self.subTest(field=field, value=value):
+                self.cards = approval_cards.ApprovalCards()
+                card = self.request()
+                self.cards.approve(card.id, approver="owner", now=NOW)
+                setattr(self.cards._cards[card.id], field, value)
+                with self.assertRaises(PermissionError):
+                    self.cards.consume(card.id, send_op(),
+                                       consumer="gate", now=NOW)
+                self.assertEqual(self.cards.get(card.id).status,
+                                 "approved")
+        # 書き換えていない承認はそのまま消費できる
+        self.cards = approval_cards.ApprovalCards()
+        card = self.request()
+        self.cards.approve(card.id, approver="owner", now=NOW)
+        consumed = self.cards.consume(card.id, send_op(),
+                                      consumer="gate", now=NOW)
+        self.assertEqual(consumed.status, "consumed")
+
     def test_unapproved_and_expired_approval_cannot_be_consumed(self):
         card = self.request(ttl_seconds=60)
         with self.assertRaises(PermissionError):
             self.cards.consume(card.id, send_op(), consumer="gate",
                                now=NOW)
-        self.cards.approve(card.id, approver="hiroto", now=NOW)
+        self.cards.approve(card.id, approver="owner", now=NOW)
         with self.assertRaises(PermissionError):
             self.cards.consume(card.id, send_op(), consumer="gate",
                                now=NOW + timedelta(seconds=61))
@@ -150,7 +260,7 @@ class ApprovalCardsTest(unittest.TestCase):
                 send_op(), summary="案内", reason="依頼のため",
                 requested_by="rusuban", now=NOW)
             self.assertEqual(dup.id, card.id)
-            first.approve(card.id, approver="hiroto", now=NOW)
+            first.approve(card.id, approver="owner", now=NOW)
             consumed = second.consume(card.id, send_op(),
                                       consumer="gate", now=NOW)
             self.assertEqual(consumed.status, "consumed")
@@ -173,12 +283,78 @@ class ApprovalCardsTest(unittest.TestCase):
             card = cards.request(
                 send_op(), summary="案内", reason="依頼のため",
                 requested_by="rusuban", now=NOW)
-            cards.approve(card.id, approver="hiroto", now=NOW)
+            cards.approve(card.id, approver="owner", now=NOW)
             reopened = approval_cards.ApprovalCards(path)
             loaded = reopened.get(card.id)
             self.assertEqual(loaded.status, "approved")
             self.assertEqual(loaded.effect_digest, card.effect_digest)
             self.assertEqual(reopened.pending(now=NOW), [])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "mkfifo required")
+    def test_save_tmp_symlink_does_not_overwrite_other_file(self):
+        # 保存の一時名が pid・スレッドID の予測可能な形だと、
+        # 先回りで置かれた symlink 経由で台帳等の別ファイルが
+        # カード JSON で上書きされ、os.replace でカード置き場
+        # 自体がその symlink に化ける。推測できない名で排他
+        # 作成するため、予測名の symlink は触られず、通常の
+        # 保存と読み戻しは従来どおり通る
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "cards.json")
+            victim = os.path.join(tmp, "ledger.jsonl")
+            with open(victim, "w", encoding="utf-8") as f:
+                f.write("ORIGINAL\n")
+            predicted = "%s.%d.%d.tmp" % (
+                path, os.getpid(), threading.get_ident())
+            os.symlink(victim, predicted)
+            cards = approval_cards.ApprovalCards(path)
+            card = cards.request(
+                send_op(), summary="案内", reason="依頼のため",
+                requested_by="rusuban", now=NOW)
+            with open(victim, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "ORIGINAL\n")
+            self.assertFalse(os.path.islink(path))
+            reopened = approval_cards.ApprovalCards(path)
+            self.assertEqual(reopened.get(card.id).status, "pending")
+
+    def test_non_regular_cards_or_lock_does_not_block(self):
+        # 保存先・ロック先が FIFO・デバイス・ディレクトリへ
+        # 差し替わっても読み込み・カード作成が止まらず、保存先は
+        # 例外文に出ない
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo = os.path.join(tmp, "fifo.json")
+            os.mkfifo(fifo)
+            zero = os.path.join(tmp, "zero.json")
+            os.symlink("/dev/zero", zero)
+            directory = os.path.join(tmp, "dir.json")
+            os.mkdir(directory)
+            for path in (fifo, zero, directory):
+                with self.assertRaises(ValueError) as caught:
+                    approval_cards.ApprovalCards(path)
+                self.assertNotIn(tmp, str(caught.exception))
+            # ロック先だけ FIFO でも、カード作成で止まらず
+            # 保存もされない
+            path = os.path.join(tmp, "cards.json")
+            os.mkfifo(path + ".lock")
+            cards = approval_cards.ApprovalCards(path)
+            with self.assertRaises(ValueError) as caught:
+                cards.request(
+                    send_op(), summary="案内", reason="依頼のため",
+                    requested_by="rusuban", now=NOW)
+            self.assertNotIn(tmp, str(caught.exception))
+            self.assertFalse(os.path.exists(path))
+            # 通常ファイルへのリンクと、まだ無い保存先は従来どおり
+            real = os.path.join(tmp, "real.json")
+            with open(real, "w", encoding="utf-8") as f:
+                f.write("[]")
+            link = os.path.join(tmp, "link.json")
+            os.symlink(real, link)
+            self.assertEqual(
+                approval_cards.ApprovalCards(link).pending(now=NOW), [])
+            self.assertEqual(
+                approval_cards.ApprovalCards(
+                    os.path.join(tmp, "missing.json")
+                ).pending(now=NOW), [])
+
 
     def test_save_fsyncs_parent_dir_after_replace(self):
         # 本体の fsync と os.replace だけでは差し替えの登録が
@@ -192,7 +368,7 @@ class ApprovalCardsTest(unittest.TestCase):
             card = cards.request(
                 send_op(), summary="案内", reason="依頼のため",
                 requested_by="rusuban", now=NOW)
-            cards.approve(card.id, approver="hiroto", now=NOW)
+            cards.approve(card.id, approver="owner", now=NOW)
 
             events = []
             real_fsync = os.fsync
@@ -223,7 +399,7 @@ class ApprovalCardsTest(unittest.TestCase):
             other = cards.request(
                 send_op(target="user-2"), summary="案内",
                 reason="依頼のため", requested_by="rusuban", now=NOW)
-            cards.approve(other.id, approver="hiroto", now=NOW)
+            cards.approve(other.id, approver="owner", now=NOW)
 
             def failing_dir_fsync(fd):
                 if stat.S_ISDIR(os.fstat(fd).st_mode):
@@ -253,11 +429,11 @@ class ApprovalCardsTest(unittest.TestCase):
             for name in ("done", "no_intent", "intent_only", "mismatch"):
                 op = send_op(target=name, payload=name)
                 card = self.request(op)
-                self.cards.approve(card.id, approver="hiroto", now=NOW)
+                self.cards.approve(card.id, approver="owner", now=NOW)
                 cards[name] = (op, self.cards.consume(
                     card.id, op, consumer="gate", now=NOW))
 
-            def append(name, result, task_id, approver="hiroto"):
+            def append(name, result, task_id, approver="owner"):
                 op, card = cards[name]
                 ledger.append(
                     ledger_path, tier="light", source="test",
@@ -281,7 +457,7 @@ class ApprovalCardsTest(unittest.TestCase):
                 action="external_send", decision=decision, result="intent",
                 task_id="task-unknown",
                 detail={"approval_id": "unknown-card",
-                        "approval_digest": "x" * 64, "approver": "hiroto"})
+                        "approval_digest": "x" * 64, "approver": "owner"})
 
             rows = {r["card_id"]: r
                     for r in self.cards.reconcile_consumed(ledger_path)}
@@ -308,13 +484,13 @@ class ApprovalCardsTest(unittest.TestCase):
             ledger_path = os.path.join(tmp, "ledger.jsonl")
             op = send_op()
             card = self.request(op)
-            self.cards.approve(card.id, approver="hiroto", now=NOW)
+            self.cards.approve(card.id, approver="owner", now=NOW)
             self.cards.consume(card.id, op, consumer="gate", now=NOW)
 
             # 確認者・理由が無い、操作が違う場合は再発行しない
             for kw in ({"confirmed_by": "rusuban",
                         "confirmation_reason": "未実行を確認"},
-                       {"confirmed_by": "hiroto",
+                       {"confirmed_by": "owner",
                         "confirmation_reason": " "}):
                 with self.assertRaises((PermissionError, ValueError)):
                     self.cards.reissue_consumed(
@@ -322,12 +498,12 @@ class ApprovalCardsTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card.id, send_op(payload="別の内容"),
-                    ledger_path=ledger_path, confirmed_by="hiroto",
+                    ledger_path=ledger_path, confirmed_by="owner",
                     confirmation_reason="未実行を確認", now=NOW)
 
             new = self.cards.reissue_consumed(
                 card.id, op, ledger_path=ledger_path,
-                confirmed_by="hiroto",
+                confirmed_by="owner",
                 confirmation_reason="プロセス停止を確認し送信記録なし",
                 now=NOW)
             self.assertNotEqual(new.id, card.id)
@@ -341,14 +517,14 @@ class ApprovalCardsTest(unittest.TestCase):
             # 繰り返しても後継カードを二重に作らない
             again = self.cards.reissue_consumed(
                 card.id, op, ledger_path=ledger_path,
-                confirmed_by="hiroto",
+                confirmed_by="owner",
                 confirmation_reason="未実行を確認", now=NOW)
             self.assertEqual(again.id, new.id)
 
             # intentのみ (作用したか不明) は再発行できない
             op2 = send_op(target="user-2", payload="別件")
             card2 = self.request(op2)
-            self.cards.approve(card2.id, approver="hiroto", now=NOW)
+            self.cards.approve(card2.id, approver="owner", now=NOW)
             self.cards.consume(card2.id, op2, consumer="gate", now=NOW)
             decision = policy.evaluate("external_send", "light",
                                        recipient_allowlisted=True)
@@ -361,11 +537,11 @@ class ApprovalCardsTest(unittest.TestCase):
                 effect_digest=card2.effect_digest, scope=op2.scope,
                 detail={"approval_id": card2.id,
                         "approval_digest": card2.effect_digest,
-                        "approver": "hiroto"})
+                        "approver": "owner"})
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card2.id, op2, ledger_path=ledger_path,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行のはず", now=NOW)
 
     def test_confirm_intent_outcome_then_reissue_only_if_not_executed(self):
@@ -379,7 +555,7 @@ class ApprovalCardsTest(unittest.TestCase):
             def intent_only(target, payload, task_id):
                 op = send_op(target=target, payload=payload)
                 card = self.request(op)
-                self.cards.approve(card.id, approver="hiroto", now=NOW)
+                self.cards.approve(card.id, approver="owner", now=NOW)
                 self.cards.consume(card.id, op, consumer="gate", now=NOW)
                 ledger.append(
                     ledger_path, tier="light", source="test",
@@ -390,22 +566,22 @@ class ApprovalCardsTest(unittest.TestCase):
                     effect_digest=card.effect_digest, scope=op.scope,
                     detail={"approval_id": card.id,
                             "approval_digest": card.effect_digest,
-                            "approver": "hiroto"})
+                            "approver": "owner"})
                 return op, card
 
             op, card = intent_only("user-1", "案内", "task-a")
             for kw in ({"confirmed_by": "rusuban", "outcome": "not_executed",
                         "confirmation_reason": "宛先に記録なし"},
-                       {"confirmed_by": "hiroto", "outcome": "unknown",
+                       {"confirmed_by": "owner", "outcome": "unknown",
                         "confirmation_reason": "宛先に記録なし"},
-                       {"confirmed_by": "hiroto",
+                       {"confirmed_by": "owner",
                         "outcome": "not_executed",
                         "confirmation_reason": " "}):
                 with self.assertRaises((PermissionError, ValueError)):
                     self.cards.confirm_intent_outcome(
                         card.id, ledger_path=ledger_path, now=NOW, **kw)
             confirmed = self.cards.confirm_intent_outcome(
-                card.id, ledger_path=ledger_path, confirmed_by="hiroto",
+                card.id, ledger_path=ledger_path, confirmed_by="owner",
                 outcome="not_executed",
                 confirmation_reason="宛先側の受信記録に無いことを確認",
                 now=NOW)
@@ -420,12 +596,12 @@ class ApprovalCardsTest(unittest.TestCase):
             # 食い違う結果への書き換えはできない
             with self.assertRaises(PermissionError):
                 self.cards.confirm_intent_outcome(
-                    card.id, ledger_path=ledger_path, confirmed_by="hiroto",
+                    card.id, ledger_path=ledger_path, confirmed_by="owner",
                     outcome="executed",
                     confirmation_reason="やはり届いていた", now=NOW)
             new = self.cards.reissue_consumed(
                 card.id, op, ledger_path=ledger_path,
-                confirmed_by="hiroto",
+                confirmed_by="owner",
                 confirmation_reason="外部確認で未実行と記録済み", now=NOW)
             self.assertEqual(new.status, "pending")
             self.assertEqual(self.cards.get(card.id).status, "consumed")
@@ -433,13 +609,13 @@ class ApprovalCardsTest(unittest.TestCase):
             # 実行済みと記録されたものは再発行できない
             op2, card2 = intent_only("user-2", "別件", "task-b")
             self.cards.confirm_intent_outcome(
-                card2.id, ledger_path=ledger_path, confirmed_by="hiroto",
+                card2.id, ledger_path=ledger_path, confirmed_by="owner",
                 outcome="executed",
                 confirmation_reason="宛先側に受信記録あり", now=NOW)
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card2.id, op2, ledger_path=ledger_path,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行のはず", now=NOW)
 
     def test_reconcile_broken_ledger_never_allows_reissue(self):
@@ -450,7 +626,7 @@ class ApprovalCardsTest(unittest.TestCase):
             ledger_path = os.path.join(tmp, "ledger.jsonl")
             op = send_op()
             card = self.request(op)
-            self.cards.approve(card.id, approver="hiroto", now=NOW)
+            self.cards.approve(card.id, approver="owner", now=NOW)
             self.cards.consume(card.id, op, consumer="gate", now=NOW)
             decision = policy.evaluate("external_send", "light",
                                        recipient_allowlisted=True)
@@ -463,7 +639,7 @@ class ApprovalCardsTest(unittest.TestCase):
                 effect_digest=card.effect_digest, scope=op.scope,
                 detail={"approval_id": card.id,
                         "approval_digest": card.effect_digest,
-                        "approver": "hiroto"})
+                        "approver": "owner"})
             # 空行の挿入 (read_all は飛ばしていた) で台帳を壊す
             with open(ledger_path, "a", encoding="utf-8") as f:
                 f.write("\n")
@@ -475,7 +651,7 @@ class ApprovalCardsTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card.id, op, ledger_path=ledger_path,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行を確認", now=NOW)
             # 壊れたリンクも「まだ無い (intent無し)」にしない
             broken = os.path.join(tmp, "broken.jsonl")
@@ -486,7 +662,7 @@ class ApprovalCardsTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card.id, op, ledger_path=broken,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行を確認", now=NOW)
             # まだ無い記録先は従来どおり intent無し
             rows = {r["card_id"]: r for r in self.cards.reconcile_consumed(
@@ -505,7 +681,7 @@ class ApprovalSummaryTest(unittest.TestCase):
             cards.request(send_op("user-2"), ttl_seconds=60, **kw)
             approved = cards.request(send_op("user-3"),
                                      ttl_seconds=3600, **kw)
-            cards.approve(approved.id, approver="hiroto", now=NOW)
+            cards.approve(approved.id, approver="owner", now=NOW)
             with open(path, "rb") as f:
                 before = f.read()
             payload = approval_cards.ApprovalCards(path).summary(
@@ -539,7 +715,7 @@ class ApprovalSummaryTest(unittest.TestCase):
                 rollback_plan="訂正文を送る", **kw)
             approved = cards.request(send_op("user-2"),
                                      ttl_seconds=60, **kw)
-            cards.approve(approved.id, approver="hiroto", now=NOW)
+            cards.approve(approved.id, approver="owner", now=NOW)
             cards.request(send_op("user-3"), ttl_seconds=3600, **kw)
             # 期限切れが無い間は案内を出さない
             self.assertIsNone(cards.summary(now=NOW)["expired_guidance"])
@@ -618,7 +794,7 @@ class ApprovalSummaryTest(unittest.TestCase):
                                     **kw)
             approved = cards.request(send_op("user-4"),
                                      ttl_seconds=1800, **kw)
-            cards.approve(approved.id, approver="hiroto", now=NOW)
+            cards.approve(approved.id, approver="owner", now=NOW)
             # NOW 時点は残り3600秒ちょうどと60秒の2件 (承認済み除く)
             self.assertEqual(
                 cards.summary(now=NOW)["expiring_soon"]["count"], 2)
@@ -689,7 +865,7 @@ class ApprovalProofTest(unittest.TestCase):
         card = self.cards.request(
             self.op, summary="案内文の送信", reason="本人が依頼した連絡のため",
             requested_by="rusuban", now=NOW)
-        self.cards.approve(card.id, approver="hiroto", now=NOW)
+        self.cards.approve(card.id, approver="owner", now=NOW)
         self.card = self.cards.consume(
             card.id, self.op, consumer="gate", now=NOW)
 
@@ -725,7 +901,7 @@ class ApprovalProofTest(unittest.TestCase):
             now=NOW)
         with self.assertRaises(PermissionError):
             approval_cards.build_proof(card, key=self.KEY)
-        self.cards.approve(card.id, approver="hiroto", now=NOW)
+        self.cards.approve(card.id, approver="owner", now=NOW)
         with self.assertRaises(PermissionError):
             approval_cards.build_proof(self.cards.get(card.id), key=self.KEY)
         with self.assertRaises(ValueError):
@@ -746,6 +922,46 @@ class ApprovalProofTest(unittest.TestCase):
                     os.path.join(tmp, "absent.json"), key=self.KEY),
                 {"valid": False, "reason": "malformed"})
 
+    def test_proof_file_fsyncs_file_then_parent_dir(self):
+        # 本体 fsync だけでは新規証明のディレクトリ登録が
+        # クラッシュで消え、承認証明が無かったことになりうる。
+        # 親ディレクトリも固定してから返し、固定失敗は成功にしない。
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "proof.json")
+            events, real = [], os.fsync
+
+            def recording(fd):
+                kind = "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) \
+                    else "file"
+                events.append(f"fsync:{kind}")
+                return real(fd)
+
+            with mock.patch.object(approval_cards.os, "fsync", recording):
+                approval_cards.write_proof_file(
+                    path, self.card, key=self.KEY)
+            self.assertEqual(events, ["fsync:file", "fsync:dir"])
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertTrue(approval_cards.verify_proof_file(
+                path, key=self.KEY, op=self.op)["valid"])
+
+            path2 = os.path.join(tmp, "proof2.json")
+
+            def failing_dir(fd):
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError("synthetic")
+                return real(fd)
+
+            with mock.patch.object(approval_cards.os, "fsync",
+                                   failing_dir):
+                with self.assertRaises(OSError) as ctx:
+                    approval_cards.write_proof_file(
+                        path2, self.card, key=self.KEY)
+            self.assertNotIn(path2, str(ctx.exception))
+            # 書き出し済みファイルは保持され、0600 も維持される
+            self.assertTrue(approval_cards.verify_proof_file(
+                path2, key=self.KEY, op=self.op)["valid"])
+            self.assertEqual(os.stat(path2).st_mode & 0o777, 0o600)
+
 
 class ApprovalGateRevalidationTest(unittest.TestCase):
     """agent-approval-gate 型: 実行直前の再検証と effect_uncertain 保持。"""
@@ -758,8 +974,36 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
             op or send_op(), summary="案内文の送信",
             reason="本人が依頼した連絡のため",
             requested_by="rusuban", now=NOW)
-        self.cards.approve(card.id, approver="hiroto", now=NOW)
+        self.cards.approve(card.id, approver="owner", now=NOW)
         return card
+
+    def test_broken_ledger_does_not_burn_approval(self):
+        # 台帳が壊れている間はカードを消費せず止める。handler 未実行
+        # なのに承認だけ焼けると、台帳復旧後に再開できない。
+        # 復旧後は同じカードで1回だけ実行できる
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            with open(ledger_path, "w", encoding="utf-8") as f:
+                f.write('{"tampered": true}\n')
+            card = self.approved()
+            calls = []
+            effect = gate.EffectExecutor(
+                name="synthetic", action="external_send",
+                handler=lambda op: calls.append(op))
+            with self.assertRaises(gate.GateBlocked):
+                gate.execute_with_approved(
+                    send_op(), effect, approval_cards=self.cards,
+                    card_id=card.id, consumer="gate", source="synthetic",
+                    actor="orina", ledger_path=ledger_path, now=NOW)
+            self.assertEqual(calls, [])
+            self.assertEqual(self.cards.get(card.id).status, "approved")
+            os.remove(ledger_path)
+            gate.execute_with_approved(
+                send_op(), effect, approval_cards=self.cards,
+                card_id=card.id, consumer="gate", source="synthetic",
+                actor="orina", ledger_path=ledger_path, now=NOW)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(self.cards.get(card.id).status, "consumed")
 
     def test_consume_revalidates_current_policy_before_consuming(self):
         card = self.approved()
@@ -809,7 +1053,7 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 self.cards.reissue_consumed(
                     card.id, send_op(), ledger_path=ledger_path,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行を確認", now=NOW)
             # 依頼者・自己名義では解けない
             for name in ("rusuban", "agent", ""):
@@ -819,13 +1063,13 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
                         outcome="not_executed",
                         confirmation_reason="宛先側に記録なし", now=NOW)
             resolved = self.cards.resolve_effect_uncertain(
-                card.id, confirmed_by="hiroto", outcome="not_executed",
+                card.id, confirmed_by="owner", outcome="not_executed",
                 confirmation_reason="宛先側に記録なし", now=NOW)
             self.assertEqual(resolved.effect_state, "")
             self.assertEqual(self.cards.effect_uncertain_cards(), [])
             new = self.cards.reissue_consumed(
                 card.id, send_op(), ledger_path=ledger_path,
-                confirmed_by="hiroto",
+                confirmed_by="owner",
                 confirmation_reason="未実行を確認", now=NOW)
             self.assertEqual(new.status, "pending")
 
@@ -842,7 +1086,7 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cards.mark_effect_uncertain(
                     card.id, reason_class="timeout", now=NOW)
-            cards.approve(card.id, approver="hiroto", now=NOW)
+            cards.approve(card.id, approver="owner", now=NOW)
             cards.consume(card.id, op, consumer="gate", now=NOW,
                           tier="light")
             with self.assertRaises(ValueError):
@@ -855,13 +1099,13 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
             self.assertEqual(reopened.get(card.id).effect_state,
                              "effect_uncertain")
             reopened.resolve_effect_uncertain(
-                card.id, confirmed_by="hiroto", outcome="executed",
+                card.id, confirmed_by="owner", outcome="executed",
                 confirmation_reason="宛先側で受信を確認", now=NOW)
             # 実行済みと確認されたら保持が解けても再発行できない
             with self.assertRaises(PermissionError):
                 reopened.reissue_consumed(
                     card.id, op, ledger_path=ledger_path,
-                    confirmed_by="hiroto",
+                    confirmed_by="owner",
                     confirmation_reason="未実行を確認", now=NOW)
             # 確認済みへ後から保持は立て直せない
             with self.assertRaises(PermissionError):
@@ -871,3 +1115,130 @@ class ApprovalGateRevalidationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WindowsCompatTest(unittest.TestCase):
+    def test_ledger_and_cards_work_without_fcntl(self):
+        # Windows 単体利用 (quickstart 記載) の入口確認。
+        # fcntl・os.pread・os.fchmod が無く msvcrt だけがある
+        # 環境を子プロセスで再現し、台帳追記・検証と承認
+        # カードの発行→承認→消費が通ることを確かめる。
+        # 実 Windows での確認ではない (合成)。
+        import subprocess
+        import sys
+        script = r"""
+import os, sys, types
+# os.name を切り替える前に標準ライブラリを読み込んでおく
+import csv, html, io, json, re, shlex, shutil, statistics, subprocess, tempfile, threading, uuid
+sys.modules["fcntl"] = None  # import fcntl を ImportError にする
+calls = []
+fake = types.ModuleType("msvcrt")
+fake.LK_LOCK = 1
+fake.LK_UNLCK = 0
+fake.locking = lambda fd, mode, n: calls.append((mode, n))
+sys.modules["msvcrt"] = fake
+os.name = "nt"
+for attr in ("pread", "fchmod"):
+    if hasattr(os, attr):
+        delattr(os, attr)
+# パッケージ初期化 (他モジュールの読み込み) を迂回し、
+# Orina の核モジュールだけを対象にする
+_pkg = types.ModuleType("rusuban")
+_pkg.__path__ = [os.path.join(os.getcwd(), "rusuban")]
+sys.modules["rusuban"] = _pkg
+from rusuban import approval_cards, gate, ledger, policy
+base = sys.argv[1]
+ledger_path = os.path.join(base, "ledger.jsonl")
+ledger.append(ledger_path, tier="light", source="test",
+              actor="owner", action="check",
+              decision=policy.Decision("allow", "R-READ", "q", "r"))
+result = ledger.verify(ledger_path)
+assert result["ok"] and result["rows"] == 1, result
+cards = approval_cards.ApprovalCards(os.path.join(base, "cards.json"))
+op = gate.Operation(action="external_send", scope="user-1",
+                    target="user-1", payload_text="hello")
+card = cards.request(op, summary="s", reason="r",
+                     requested_by="test")
+cards.approve(card.id, approver="owner")
+consumed = cards.consume(card.id, op, consumer="gate")
+assert consumed.status == "consumed", consumed
+assert (1, 1) in calls and (0, 1) in calls, calls
+print("windows-compat-ok", len(calls))
+"""
+        with tempfile.TemporaryDirectory() as d:
+            proc = subprocess.run(
+                [sys.executable, "-c", script, d],
+                capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("windows-compat-ok", proc.stdout)
+
+    def test_windows_mode_bits_are_not_judged_as_too_open(self):
+        # Windows の st_mode は実ACLでなく 0666 程度の合成値。
+        # 権限ビットで判定すると設定・秘密ファイル・鍵が常に
+        # 「広すぎる」になり、doctor の次の一手が chmod 提示で
+        # 止まり続ける。合成の Windows 判定では不明として扱い、
+        # 通常判定では従来どおり広すぎると出ることを確かめる。
+        import argparse
+        import json as _json
+        from rusuban import orina_cli, orina_patrol
+        with tempfile.TemporaryDirectory() as d:
+            config = os.path.join(d, "config.json")
+            with open(config, "w", encoding="utf-8") as f:
+                _json.dump({}, f)
+            os.chmod(config, 0o666)
+            secret = os.path.join(d, "id_rsa")
+            with open(secret, "w", encoding="utf-8") as f:
+                f.write("synthetic")
+            os.chmod(secret, 0o666)
+            args = argparse.Namespace(config=config)
+            with mock.patch.object(ledger, "_WINDOWS", True):
+                diag = orina_cli._delivery_diagnosis(args)
+                findings = orina_patrol.check_secret_permissions(
+                    home=None, extra_paths=[secret])
+                material = ledger._key_permission_material(
+                    {"key_present": True, "key_mode_octal": None,
+                     "checkpoint_status": "ok", "due": True})
+            self.assertFalse(diag["config"]["too_open"])
+            self.assertIsNone(diag["config"]["permissions"])
+            self.assertEqual(findings, [])
+            self.assertFalse(material["tightening_needed"])
+            self.assertIsNone(material["fix_held_reason"])
+            # 通常 (POSIX) 判定では従来どおり広すぎると出る
+            diag = orina_cli._delivery_diagnosis(args)
+            self.assertTrue(diag["config"]["too_open"])
+            findings = orina_patrol.check_secret_permissions(
+                home=None, extra_paths=[secret])
+            self.assertEqual([f.rule_id for f in findings],
+                             ["R-ORINA-SECRET-PERMS"])
+
+    def test_modules_import_without_getloadavg(self):
+        # Windows には os.getloadavg が無い。既定引数に直接書くと
+        # 関数定義時点で AttributeError になり、guardian と
+        # orina_patrol 自体が読み込めず CLI が起動できない。
+        # 合成環境で属性を消してから読み込み、負荷は呼び出し時に
+        # 例外 (不明) になること、0 扱いにならないことを確かめる。
+        # 実 Windows での確認ではない (合成)。
+        import subprocess
+        import sys
+        script = r"""
+import os, sys, types
+import csv, html, io, json, re, shlex, shutil, statistics, subprocess, tempfile, threading, uuid
+if hasattr(os, "getloadavg"):
+    delattr(os, "getloadavg")
+_pkg = types.ModuleType("rusuban")
+_pkg.__path__ = [os.path.join(os.getcwd(), "rusuban")]
+sys.modules["rusuban"] = _pkg
+from rusuban import guardian, ledger, orina_patrol
+try:
+    ledger.system_load_average()
+except AttributeError:
+    pass
+else:
+    raise AssertionError("負荷不明は例外でなければならない")
+print("no-getloadavg-import-ok")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("no-getloadavg-import-ok", proc.stdout)

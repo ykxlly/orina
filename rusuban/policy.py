@@ -21,6 +21,8 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
+from .identity import is_self_name
+
 ALLOW = "allow"
 BOUNDARY = "boundary"
 DENY = "deny"
@@ -339,14 +341,13 @@ DECAY_WEAKENED = 1
 DECAY_EXPIRED = 0
 _MAX_PERMISSION_TERM = timedelta(days=366)
 _MAX_IDLE_DECAY_SECONDS = 366 * 24 * 60 * 60
-_SELF_GRANTOR_NAMES = frozenset(
-    {"rusuban", "bot", "agent", "ai-hayato", "self", "system"})
+# 自己名義の予約名判定は identity.is_self_name を共用する
 
 
 def _plain_person(value):
     plain = _plain_capped(value)
     if plain is None or not plain.strip() \
-            or plain.strip().lower() in _SELF_GRANTOR_NAMES:
+            or is_self_name(plain):
         return None
     return plain.strip()
 

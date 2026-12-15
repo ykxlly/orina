@@ -7,7 +7,8 @@
 
 入れるのは分類と件数だけ。台帳の自由文・生の IP・ユーザー名・
 ログ本文・パスは写さない。送信はしない。生成だけ。
-時刻が読めない行と未来の行は期間集計へ入れず、件数だけ示す。
+時刻が読めない行と時計ずれ許容 (台帳の定数) を超えた未来の行は
+期間集計へ入れず、件数だけ示す。許容内の未来行は当期間へ数える。
 復元テスト記録を渡したときは、バックアップ鮮度 (記録上24時間超が
 確定する分類・確認不能な分類) と復元テストの四半期期限 (期限切れ・
 合格記録なしの分類と次回期限) を併記する。鮮度の古さ・確認不能・
@@ -34,7 +35,7 @@ revocation は null のままにする。失効・差し替えは実行しない
 本人の反応だけを、task_id ごとの最新申告で数える (訂正前の申告・
 対応する boundary が無い反応・allow / deny への反応は数えない)。
 期間への帰属は最新申告の時刻で決める。誤報率 (ok の割合) は
-反応が10件未満の間は率を出さず、件数と下限までの残りだけ示す。
+反応が10件以下の間は率を出さず、件数と下限までの残りだけ示す。
 fix の内訳 (judgment / wording / unspecified) も最新申告だけで
 数え、誤報率と並べて出す。分類なしの旧 fix は unspecified。
 効果指標の前期間差分も併記する。未対処件数は今の件数と期間開始
@@ -123,7 +124,7 @@ def _period(rows, start, end):
 def _boundary_reactions(rows, start, end):
     """期間内の boundary 反応を最新申告だけで集計する。
 
-    対象は guardian の boundary 観測 (誤報率の分母と同じ)。
+    対象は SSH・巡回の boundary 観測 (誤報率の分母と同じ)。
     同じ task_id への訂正は最新申告だけを、その申告時刻の
     期間へ数える。時刻が読めない・未来の最新申告は数えない。
     """
@@ -135,7 +136,8 @@ def _boundary_reactions(rows, start, end):
         task_id = row.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             continue
-        if row.get("action") == guardian.ACTION \
+        if row.get("action") in (guardian.ACTION,
+                                 orina_patrol.ACTION) \
                 and row.get("decision") == policy.BOUNDARY:
             boundary.add(task_id)
         elif row.get("action") == feedback.FEEDBACK_ACTION \
@@ -158,10 +160,10 @@ def _boundary_reactions(rows, start, end):
         "fix_kinds": {name: fix_kinds.get(name, 0)
                       for name in feedback.FIX_KIND_KEYS},
         "rate": (reactions.get("ok", 0) / reacted
-                 if reacted >= feedback.MIN_RATE_SAMPLE else None),
-        "min_sample": feedback.MIN_RATE_SAMPLE,
+                 if reacted >= guardian.MIN_RATE_SAMPLE else None),
+        "min_sample": guardian.MIN_RATE_SAMPLE,
         "needed_for_rate": max(
-            0, feedback.MIN_RATE_SAMPLE - reacted),
+            0, guardian.MIN_RATE_SAMPLE - reacted),
     }
 
 
@@ -172,8 +174,8 @@ def _pending_age_note(pending_age, lang):
     実際は古い可能性があることを分けて書く。
     """
     parts = []
-    for verdict in (policy.BOUNDARY, policy.DENY):
-        part = pending_age[verdict]
+    for verdict in (policy.BOUNDARY, policy.DENY, "unknown"):
+        part = pending_age.get(verdict) or {"count": 0}
         if not part["count"]:
             continue
         age = part["oldest_age_days"]
@@ -199,8 +201,10 @@ def _pending_age_note(pending_age, lang):
 
 
 def _delta(current, previous):
+    # unknown (判定不明) も見出しの内訳に入れ、内訳の合計が
+    # 観測数と食い違わないようにする。
     return {key: current.get(key, 0) - previous.get(key, 0)
-            for key in ("observations",) + _VERDICTS}
+            for key in ("observations",) + _VERDICTS + ("unknown",)}
 
 
 # 保守状態の物差しは通知下書きと共用するため orina_notify 側に置く。
@@ -375,9 +379,16 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
         now = datetime.now(JST)
     elif not isinstance(now, datetime) or now.tzinfo is None:
         raise WeeklySummaryError("now はタイムゾーンつきで指定する")
+    # 日付のみ項目 (実施日・確認日) の基準は、now の現地日付と
+    # JST日付の遅い方。期間・台帳時刻はJST基準のまま。
+    local_date = now.date()
     now = now.astimezone(JST).replace(microsecond=0)
-    end = now + timedelta(seconds=1)  # now の行を含める
-    start = end - timedelta(days=days)
+    date_as_of = max(now.date(), local_date)
+    # 許容内の未来行 (時計補正直後の記録) も当期間へ数える。
+    # 期間開始は許容分だけ後ろへずらさない
+    end = now + timedelta(
+        seconds=1 + ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
+    start = now + timedelta(seconds=1) - timedelta(days=days)
     prev_start = start - timedelta(days=days)
 
     undated = future = 0
@@ -406,14 +417,15 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
 
     backup = None
     if restore_record is not None:
-        backup = _backup_status(restore_record, as_of=now.date(),
+        backup = _backup_status(restore_record, as_of=date_as_of,
                                 days=days)
     revocation = None
     if revocation_inventory is not None:
         revocation = _revocation_status(revocation_inventory,
-                                        as_of=now.date())
+                                        as_of=date_as_of)
     changed = bool(
         counts.get(policy.BOUNDARY) or counts.get(policy.DENY)
+        or counts.get("unknown")
         or any_reaction or new_rules or pending
         or (backup and backup["needs_attention"])
         or (revocation and revocation["needs_attention"]))
@@ -428,6 +440,7 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
         "allow": counts.get(policy.ALLOW, 0),
         "boundary": counts.get(policy.BOUNDARY, 0),
         "deny": counts.get(policy.DENY, 0),
+        "unknown": counts.get("unknown", 0),
         "reactions": dict(reactions),
         "false_positive": false_positive,
         "new_rules": new_rules,
@@ -458,11 +471,13 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
             f"{payload['period_end']}, last {days} days)",
             f"{payload['observations']} observations "
             f"(allow {payload['allow']} / boundary "
-            f"{payload['boundary']} / deny {payload['deny']}); "
+            f"{payload['boundary']} / deny {payload['deny']} / "
+            f"unknown {payload['unknown']}); "
             f"change from the previous period: observations "
             f"{signed(delta['observations'])}, boundary "
             f"{signed(delta[policy.BOUNDARY])}, deny "
-            f"{signed(delta[policy.DENY])}",
+            f"{signed(delta[policy.DENY])}, unknown "
+            f"{signed(delta['unknown'])}",
         ]
         if by_rule:
             lines.append("By rule: " + ", ".join(
@@ -482,7 +497,7 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
         else:
             lines.append(
                 "False-positive rate not shown: too few reactions "
-                f"({reacted} of {feedback.MIN_RATE_SAMPLE}; "
+                f"({reacted} of {guardian.MIN_RATE_SAMPLE}; "
                 f"{false_positive['needed_for_rate']} more needed)")
         if reactions.get("fix"):
             kinds = false_positive["fix_kinds"]
@@ -492,7 +507,7 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
                 f"unspecified {kinds['unspecified']}")
         renotify_note = orina_notify.renotify_note(
             pending_renotify, "en")
-        lines.append("Unreacted boundary / deny: "
+        lines.append("Unreacted boundary / deny / unknown: "
                      f"{pending}"
                      + _pending_age_note(pending_age, "en")
                      + (f"; {renotify_note}" if renotify_note
@@ -519,10 +534,12 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
         f"{payload['period_end']}、直近{days}日)",
         f"観測{payload['observations']}件 "
         f"(allow {payload['allow']} / boundary {payload['boundary']} "
-        f"/ deny {payload['deny']})、前期間との差は "
+        f"/ deny {payload['deny']} / unknown {payload['unknown']})、"
+        f"前期間との差は "
         f"観測{signed(delta['observations'])}・"
         f"boundary{signed(delta[policy.BOUNDARY])}・"
-        f"deny{signed(delta[policy.DENY])}",
+        f"deny{signed(delta[policy.DENY])}・"
+        f"unknown{signed(delta['unknown'])}",
     ]
     if by_rule:
         lines.append("ルール別: " + "、".join(
@@ -540,7 +557,7 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
     else:
         lines.append("誤報率は標本不足のため非表示 "
                      f"(反応{reacted}件 / 下限"
-                     f"{feedback.MIN_RATE_SAMPLE}件、あと"
+                     f"{guardian.MIN_RATE_SAMPLE}件、あと"
                      f"{false_positive['needed_for_rate']}件)")
     if reactions.get("fix"):
         kinds = false_positive["fix_kinds"]
@@ -550,7 +567,7 @@ def build_summary(rows, *, days: int = DEFAULT_DAYS, now=None,
             f"未分類 {kinds['unspecified']}件")
     renotify_note = orina_notify.renotify_note(
         pending_renotify, "ja")
-    lines.append(f"未反応の boundary / deny: {pending}件"
+    lines.append(f"未反応の boundary / deny / unknown: {pending}件"
                  + _pending_age_note(pending_age, "ja")
                  + (f"。{renotify_note}" if renotify_note else ""))
     lines.append(_effectiveness_line(

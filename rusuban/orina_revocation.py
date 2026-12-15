@@ -14,6 +14,8 @@ import json
 import os
 import re
 import shlex
+import stat
+from . import ledger
 
 SCHEMA_VERSION = 1
 MAX_BYTES = 64 * 1024
@@ -23,6 +25,27 @@ STALE_DAYS = 90
 # だけを「近い」として次1件の候補にする。復元テストの期限が
 # 近い分類と同じ7日。
 REVIEW_DUE_SOON_DAYS = 7
+
+JST = datetime.timezone(datetime.timedelta(hours=9))
+
+
+def _today_date(moment=None):
+    """日付のみ項目の「今日」はJST日付と端末現地日の遅い方。
+
+    weekly期間・台帳時刻はJST基準のまま。開始日・実施日・確認日
+    のような日付のみの入力は現地日付で書かれるため、JSTより先の
+    地域 (UTC+14等) では現地の当日がJSTでは翌日になり、JSTだけで
+    判定すると当日の入力が未来扱いになる。逆にJSTより遅れた地域
+    ではJST当日が未来扱いにならないよう、遅い方を基準にする。
+    moment を渡す場合はそのタイムゾーンを端末現地として扱う。
+    """
+    if moment is None:
+        moment = datetime.datetime.now().astimezone()
+    return max(moment.astimezone(JST).date(), moment.date())
+
+
+# 旧名。基準はJST単独ではなくなったため新規コードでは使わない。
+_jst_date = _today_date
 
 # 分類は固定の語彙だけ。自由文を許すと値や生の識別子が混ざるため、
 # 用途・範囲・手順はすべて分類名で書く。
@@ -188,7 +211,7 @@ def _check_acyclic(entries) -> None:
 def summarize(data, as_of=None) -> dict:
     """検証済みインベントリの件数集計。分類と件数だけを出す。"""
     inv = validate(data)
-    as_of = as_of or datetime.date.today()
+    as_of = as_of or _today_date()
     by_kind, by_purpose, by_status = {}, {}, {}
     stale = unreviewed = unknown_step = 0
     for e in inv["entries"]:
@@ -225,7 +248,7 @@ def next_review(data, as_of=None) -> dict:
     持つ分類が無ければ null)。確認・失効・更新は実行しない。
     """
     inv = validate(data)
-    as_of = as_of or datetime.date.today()
+    as_of = as_of or _today_date()
     queue = []
     far_dues = []
     for e in inv["entries"]:
@@ -496,11 +519,35 @@ def _no_duplicate_keys(pairs):
     return out
 
 
+def _read_raw(path: str) -> bytes:
+    """インベントリの生バイトを読む。通常ファイル以外は読まない。
+
+    置き場が FIFO・デバイスへ差し替わっていると素の open は
+    書き手待ちで止まる (合成で実測: 3秒で戻らない)。止まらない
+    開き方で通常ファイルか確かめてから上限+1まで読む。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("インベントリが通常ファイルでない")
+        chunks, total = [], 0
+        while total <= MAX_BYTES:
+            chunk = os.read(fd, MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def load(path: str) -> dict:
     """ファイルを読み取り専用で検証する。書き換えない。"""
     try:
-        with open(path, "rb") as f:
-            raw = f.read(MAX_BYTES + 1)
+        raw = _read_raw(path)
     except OSError as exc:
         raise InventoryError(
             f"インベントリを読めない ({type(exc).__name__})"
@@ -535,8 +582,19 @@ def template_next_step(path: str) -> dict:
 
 
 def write_template(path: str) -> None:
-    """雛形を 0600・上書き禁止で書く。"""
+    """雛形を 0600・上書き禁止で書く。
+
+    本体を fsync し、親ディレクトリも固定してから完了とする。
+    固定に失敗したら成功にしない (書き出し先は例外文に出さない)。
+    """
     text = json.dumps(template(), ensure_ascii=False, indent=2) + "\n"
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        ledger.fsync_directory(parent)
+    except OSError:
+        raise OSError("失効目録の書き出し先を固定できない") from None
