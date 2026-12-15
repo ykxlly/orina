@@ -15,7 +15,8 @@ from unittest import mock
 from datetime import datetime, timedelta, timezone
 
 from rusuban import feedback, guardian, ledger, orina_cli
-from rusuban import orina_drill, orina_metrics, orina_patrol, policy
+from rusuban import (orina_drill, orina_metrics, orina_patrol,
+                     orina_weekly, policy)
 
 JST = timezone(timedelta(hours=9))
 NOW = datetime(2026, 12, 11, 17, 23, tzinfo=JST)
@@ -56,10 +57,151 @@ class TestOrinaMetrics(unittest.TestCase):
         self.assertEqual(snap["real"]["pending_findings"], 2)
         self.assertEqual(
             snap["real"]["pending_by_verdict"],
-            {policy.BOUNDARY: 1, policy.DENY: 1})
+            {policy.BOUNDARY: 1, policy.DENY: 1, "unknown": 0})
         self.assertEqual(snap["real"]["oldest_pending_age_days"], 3)
         self.assertIn("未対処の所見: 2件",
                       orina_metrics.render_text(snap))
+
+    def test_unknown_verdict_counts_as_pending_not_ready(self):
+        # 判定不明だけでも未対処0件と書かず unknown で数え、
+        # ルールが対処準備済みでも承認提示へ回さない
+        row = _patrol_row("u" * 16, "secret:x", 2, verdict=None)
+        row["rule_id"] = "R-ORINA-SECRET-PERMS"
+        snap = orina_metrics.build_snapshot([row], now=NOW)
+        real = snap["real"]
+        self.assertEqual(real["pending_findings"], 1)
+        self.assertEqual(
+            real["pending_by_verdict"],
+            {policy.BOUNDARY: 0, policy.DENY: 0, "unknown": 1})
+        self.assertEqual(real["oldest_pending_age_days"], 2)
+        triage = real["pending_triage"]
+        self.assertEqual(
+            triage["buckets"]["remediation_ready"]["count"], 0)
+        self.assertEqual(
+            triage["buckets"]["owner_decision"]["count"], 1)
+        self.assertIsNone(triage["next_approval"])
+        self.assertEqual(triage["reaction_next_step"]["count"], 1)
+        self.assertIn("unknown 1件",
+                      orina_metrics.render_text(snap))
+        self.assertIn("unknown 1",
+                      orina_metrics.render_text(snap, "en"))
+
+    def test_reacted_unknown_clears_pending_not_in_rate(self):
+        # 判定不明へ ok/stop 反応したら未対処から外れて承認提示を
+        # 止め続けず、実反応・誤報率へは混ざらない
+        rows = []
+        for task_id, subject, result in (
+                ("u" * 16, "secret:x", "ok"),
+                ("v" * 16, "secret:y", "stop")):
+            row = _patrol_row(task_id, subject, 0, verdict=None)
+            row["rule_id"] = "R-ORINA-SECRET-PERMS"
+            rows += [row, _reaction(task_id, result)]
+        snap = orina_metrics.build_snapshot(rows, now=NOW)
+        real = snap["real"]
+        self.assertEqual(real["pending_findings"], 0)
+        self.assertEqual(
+            real["pending_by_verdict"],
+            {policy.BOUNDARY: 0, policy.DENY: 0, "unknown": 0})
+        self.assertIsNone(real["pending_triage"]["next_approval"])
+        self.assertIsNone(
+            real["pending_triage"]["reaction_next_step"])
+        self.assertEqual(real["reactions"]["reacted"], 0)
+        self.assertEqual(
+            real["reactions"]["by_result"],
+            {"ok": 0, "fix": 0, "stop": 0})
+        self.assertIsNone(
+            real["reactions"]["false_positive_rate"])
+        self.assertIn("未対処の所見: 0件",
+                      orina_metrics.render_text(snap))
+        self.assertIn("実反応: 0件",
+                      orina_metrics.render_text(snap))
+
+    def test_fix_reacted_unknown_clears_pending_not_in_rate(self):
+        # 判定不明へ fix (judgment/wording) 反応したら未対処から
+        # 外れ、実反応・誤報率へは混ざらない
+        rows = []
+        for task_id, subject, kind in (
+                ("u" * 16, "secret:x", "judgment"),
+                ("v" * 16, "secret:y", "wording")):
+            row = _patrol_row(task_id, subject, 0, verdict=None)
+            row["rule_id"] = "R-ORINA-SECRET-PERMS"
+            reaction = _reaction(task_id, "fix")
+            reaction["detail"] = {"fix_kind": kind}
+            rows += [row, reaction]
+        real = orina_metrics.build_snapshot(rows, now=NOW)["real"]
+        self.assertEqual(real["pending_findings"], 0)
+        self.assertEqual(
+            real["pending_by_verdict"],
+            {policy.BOUNDARY: 0, policy.DENY: 0, "unknown": 0})
+        self.assertIsNone(real["pending_triage"]["next_approval"])
+        self.assertIsNone(
+            real["pending_triage"]["reaction_next_step"])
+        self.assertEqual(real["reactions"]["reacted"], 0)
+        self.assertEqual(
+            real["reactions"]["by_result"],
+            {"ok": 0, "fix": 0, "stop": 0})
+        self.assertIsNone(
+            real["reactions"]["false_positive_rate"])
+        # boundary 11件 (ok6/fix3/stop2) を足しても率 6/11 のまま
+        for i in range(11):
+            task_id = f"b{i:02d}" * 4
+            result = "ok" if i < 6 else "fix" if i < 9 else "stop"
+            rows += [_boundary_row(task_id),
+                     _reaction(task_id, result)]
+        real = orina_metrics.build_snapshot(rows, now=NOW)["real"]
+        self.assertEqual(real["pending_findings"], 0)
+        self.assertEqual(real["reactions"]["by_result"],
+                         {"ok": 6, "fix": 3, "stop": 2})
+        self.assertAlmostEqual(
+            real["reactions"]["false_positive_rate"], 6 / 11)
+
+    def test_reacted_allow_deny_match_weekly_yardstick(self):
+        # allow・deny への ok/fix/stop 反応は未対処を残さず、
+        # metrics の実反応・誤報率も weekly と同じく boundary
+        # への反応だけで数える (allow/deny で標本を水増ししない)
+        rows = []
+        for i, result in enumerate(("ok", "fix", "stop")):
+            allow_id = f"a{i}" * 8
+            deny_id = f"d{i}" * 8
+            rows += [
+                _patrol_row(allow_id, f"allow:{i}", 0,
+                            verdict=policy.ALLOW),
+                _reaction(allow_id, result),
+                _patrol_row(deny_id, f"deny:{i}", 0,
+                            verdict=policy.DENY),
+                _reaction(deny_id, result),
+            ]
+        only = orina_metrics.build_snapshot(rows, now=NOW)["real"]
+        weekly_only = orina_weekly.build_summary(rows, now=NOW)
+        self.assertEqual(only["pending_findings"], 0)
+        self.assertEqual(only["pending_findings"],
+                         weekly_only["pending"])
+        self.assertEqual(only["reactions"]["reacted"], 0)
+        self.assertEqual(only["reactions"]["by_result"],
+                         weekly_only["reactions"])
+        self.assertIsNone(
+            only["reactions"]["false_positive_rate"])
+        self.assertIsNone(weekly_only["false_positive"]["rate"])
+        # boundary 11件 (ok6/fix3/stop2) を足しても率 6/11 のまま
+        for i in range(11):
+            task_id = f"b{i:02d}" * 4
+            result = "ok" if i < 6 else "fix" if i < 9 else "stop"
+            rows += [_boundary_row(task_id),
+                     _reaction(task_id, result)]
+        real = orina_metrics.build_snapshot(rows, now=NOW)["real"]
+        weekly = orina_weekly.build_summary(rows, now=NOW)
+        self.assertEqual(real["pending_findings"], weekly["pending"])
+        self.assertEqual(real["reactions"]["by_result"],
+                         {"ok": 6, "fix": 3, "stop": 2})
+        self.assertEqual(real["reactions"]["by_result"],
+                         weekly["reactions"])
+        self.assertEqual(real["reactions"]["reacted"],
+                         weekly["false_positive"]["reacted"])
+        self.assertAlmostEqual(
+            real["reactions"]["false_positive_rate"], 6 / 11)
+        self.assertAlmostEqual(
+            real["reactions"]["false_positive_rate"],
+            weekly["false_positive"]["rate"])
 
     def test_pending_reconciliation_explains_discrepancy(self):
         unknown = _patrol_row("d" * 16, "mystery", 0)
@@ -153,7 +295,9 @@ class TestOrinaMetrics(unittest.TestCase):
                 "max_age_hours": 2, "patrol_measured_at": None,
                 "patrol_age_seconds": None, "status": "unknown",
                 "presentable": False, "presentable_until": None,
-                "do_not_present_if_stale": True},
+                "do_not_present_if_stale": True,
+                "clock_skew_tolerance_seconds": 300,
+                "within_clock_skew": False},
             "reread_next_step": {
                 "command": "orina patrol",
                 "only_next_command": True,
@@ -193,6 +337,44 @@ class TestOrinaMetrics(unittest.TestCase):
         self.assertIn("次に承認提示する1件: なし\n",
                       orina_metrics.render_text(empty))
 
+    def test_reaction_next_step_when_no_approval_to_present(self):
+        # 合成: init→check 直後の SSH boundary のみ。対処承認の
+        # 提示は無くても、metrics から react への次の一手が切れない
+        snap = orina_metrics.build_snapshot(
+            [_boundary_row("g" * 16)], now=NOW,
+            draft_command="orina --ledger 'a b.jsonl' notify-draft",
+            react_command="orina --ledger 'a b.jsonl' react")
+        triage = snap["real"]["pending_triage"]
+        self.assertIsNone(triage["next_approval"])
+        self.assertEqual(triage["reaction_next_step"], {
+            "count": 1,
+            "command": "orina --ledger 'a b.jsonl' notify-draft",
+            "react_command": "orina --ledger 'a b.jsonl' react",
+            "only_next_command": True,
+            "reaction_recorded": False,
+            "sent": False, "executed": False})
+        ja = orina_metrics.render_text(snap)
+        self.assertIn("未反応1件への反応:", ja)
+        self.assertIn("notify-draft", ja)
+        self.assertIn(
+            "orina --ledger 'a b.jsonl' react <コード> ok|fix|stop",
+            ja)
+        self.assertNotIn("1件ずつ orina react <", ja)
+        self.assertNotIn("g" * 16, ja)
+        en = orina_metrics.render_text(snap, lang="en")
+        self.assertIn("React to the 1 unreacted finding(s):", en)
+        self.assertIn(
+            "orina --ledger 'a b.jsonl' react <code> ok|fix|stop",
+            en)
+        self.assertNotIn("run orina react <", en)
+        self.assertNotIn("g" * 16, en)
+        # 未反応が無ければ反応の案内は出さない
+        empty = orina_metrics.build_snapshot([], now=NOW)
+        self.assertIsNone(
+            empty["real"]["pending_triage"]["reaction_next_step"])
+        self.assertNotIn("未反応", orina_metrics.render_text(empty)
+                         .split("滞留日数")[0].split("仕分け:")[1])
+
     def test_next_approval_freshness_gate(self):
         row = _patrol_row("b" * 16, "secret:aws-dir", 0)
         row["rule_id"] = "R-ORINA-SECRET-PERMS"
@@ -224,13 +406,64 @@ class TestOrinaMetrics(unittest.TestCase):
         self.assertNotIn("secret:aws-dir", ja)
         en = orina_metrics.render_text(stale, lang="en")
         self.assertIn("over 2 hours old, so do not present", en)
-        # 未来の巡回時刻も提示可にしない
-        future = snap_at(NOW + timedelta(minutes=5))
+        # 時計ずれ許容を超える未来の巡回時刻は提示可にしない
+        future = snap_at(NOW + timedelta(minutes=6))
         gate = future["real"]["pending_triage"]["next_approval"]
         self.assertEqual(gate["freshness"]["status"], "future")
         self.assertFalse(gate["freshness"]["presentable"])
         self.assertIn("not measured, so do not present",
                       orina_metrics.render_text(future, lang="en"))
+
+    def test_future_within_clock_skew_presentable_until_not_extended(self):
+        # 合成: 巡回時に時計が3分進んでいて補正された設置。
+        # measured_at が許容内未来でも鮮度判定だけ止まり続けず、
+        # 提示期限は巡回時刻+2時間へ延ばさず今+2時間まで。
+        row = _patrol_row("b" * 16, "secret:aws-dir", 0)
+        row["rule_id"] = "R-ORINA-SECRET-PERMS"
+        steps = [{"step": "listening", "acquisition_failures": 0,
+                  "error": ""}]
+
+        def snap_at(measured):
+            return orina_metrics.build_snapshot(
+                [row], now=NOW,
+                patrol_steps={"measured_at": measured.isoformat(),
+                              "steps": steps})
+
+        for delta in (timedelta(minutes=3), timedelta(minutes=5)):
+            snap = snap_at(NOW + delta)
+            nxt = snap["real"]["pending_triage"]["next_approval"]
+            fresh = nxt["freshness"]
+            self.assertEqual(fresh["status"], "fresh")
+            self.assertTrue(fresh["presentable"])
+            self.assertTrue(fresh["within_clock_skew"])
+            self.assertEqual(
+                fresh["clock_skew_tolerance_seconds"],
+                ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
+            self.assertEqual(fresh["patrol_age_seconds"],
+                             -int(delta.total_seconds()))
+            until = (NOW + timedelta(hours=2)).isoformat()
+            self.assertEqual(fresh["presentable_until"], until)
+            self.assertNotEqual(
+                fresh["presentable_until"],
+                (NOW + delta + timedelta(hours=2)).isoformat())
+            draft = nxt["approval_draft"]
+            self.assertEqual(draft["presentable_until"], until)
+            self.assertEqual(draft["presentable_remaining_seconds"],
+                             7200)
+            self.assertFalse(draft["sent"])
+            self.assertFalse(draft["executed"])
+            self.assertIn("直近巡回は2時間以内で提示可",
+                          orina_metrics.render_text(snap))
+            self.assertNotIn("secret:aws-dir",
+                             orina_metrics.render_text(snap))
+        # 許容を1秒超えた未来は従来どおり止め、期限も出さない
+        over = snap_at(NOW + timedelta(minutes=5, seconds=1))
+        nxt = over["real"]["pending_triage"]["next_approval"]
+        self.assertEqual(nxt["freshness"]["status"], "future")
+        self.assertFalse(nxt["freshness"]["presentable"])
+        self.assertFalse(nxt["freshness"]["within_clock_skew"])
+        self.assertIsNone(nxt["freshness"]["presentable_until"])
+        self.assertIsNone(nxt["approval_draft"])
 
     def test_stale_approval_only_next_step_is_reread_patrol(self):
         row = _patrol_row("b" * 16, "secret:aws-dir", 0)
@@ -396,8 +629,8 @@ class TestOrinaMetrics(unittest.TestCase):
             nxt["freshness"]["presentable_until"],
             (NOW - timedelta(seconds=1)).isoformat())
         self.assertNotIn("承認文", orina_metrics.render_text(stale))
-        # 未来・未測定では期限を出さない
-        future = snap_at(NOW + timedelta(minutes=5))
+        # 許容を超える未来・未測定では期限を出さない
+        future = snap_at(NOW + timedelta(minutes=6))
         self.assertIsNone(future["real"]["pending_triage"][
             "next_approval"]["freshness"]["presentable_until"])
         unknown = orina_metrics.build_snapshot([row], now=NOW)
@@ -463,7 +696,7 @@ class TestOrinaMetrics(unittest.TestCase):
 
     def test_reactions_latest_only_and_rate_needs_sample(self):
         rows = []
-        for i in range(10):
+        for i in range(11):
             rows.append(_boundary_row(f"{i:016d}"))
             rows.append(_reaction(f"{i:016d}",
                                   "ok" if i < 2 else "fix"))
@@ -473,16 +706,45 @@ class TestOrinaMetrics(unittest.TestCase):
         rows.append(_reaction("f" * 16, "ok"))
         snap = orina_metrics.build_snapshot(rows, now=NOW)
         reactions = snap["real"]["reactions"]
-        self.assertEqual(reactions["reacted"], 10)
+        self.assertEqual(reactions["reacted"], 11)
         self.assertEqual(reactions["by_result"],
-                         {"ok": 1, "fix": 8, "stop": 1})
+                         {"ok": 1, "fix": 9, "stop": 1})
         self.assertAlmostEqual(
-            reactions["false_positive_rate"], 0.1)
+            reactions["false_positive_rate"], 1 / 11)
         few = orina_metrics.build_snapshot(rows[:4], now=NOW)
         self.assertIsNone(
             few["real"]["reactions"]["false_positive_rate"])
         self.assertEqual(
-            few["real"]["reactions"]["needed_for_rate"], 8)
+            few["real"]["reactions"]["needed_for_rate"], 9)
+
+    def test_patrol_boundary_reaction_counts_everywhere(self):
+        # 巡回所見 (秘密権限等) への反応も SSH boundary と同じく
+        # metrics・weekly・report の反応集計と誤報率の分母に入る。
+        # deny への反応は分母に入れない
+        secret = _patrol_row("a" * 16, "secret:specified", 0)
+        secret["rule_id"] = "R-ORINA-SECRET-PERMS"
+        denied = _patrol_row("b" * 16, "secret:specified", 0,
+                             verdict=policy.DENY)
+        rows = [secret, denied,
+                _reaction("a" * 16, "fix"),
+                _reaction("b" * 16, "stop")]
+        snap = orina_metrics.build_snapshot(rows, now=NOW)
+        self.assertEqual(snap["real"]["reactions"]["reacted"], 1)
+        self.assertEqual(snap["real"]["reactions"]["by_result"],
+                         {"ok": 0, "fix": 1, "stop": 0})
+        weekly = orina_weekly.build_summary(rows, now=NOW)
+        self.assertEqual(weekly["reactions"],
+                         {"ok": 0, "fix": 1, "stop": 0})
+        self.assertEqual(weekly["false_positive"]["reacted"], 1)
+        report = guardian.false_positive_report(rows)
+        self.assertEqual(report["observations"], 2)
+        self.assertEqual(report["boundary"], 1)
+        self.assertEqual(report["allow"], 0)
+        self.assertEqual(report["deny"], 1)
+        self.assertEqual(report["reacted"], 1)
+        self.assertEqual(report["reactions"]["fix"], 1)
+        self.assertEqual(
+            report["by_rule"]["R-ORINA-SECRET-PERMS"]["fix"], 1)
 
     def test_external_measurements_validated(self):
         snap = orina_metrics.build_snapshot(
@@ -672,6 +934,30 @@ class TestOrinaMetrics(unittest.TestCase):
                 later.isoformat(timespec="seconds"))
             self.assertEqual(os.listdir(tmp), ["patrol-last.json"])
 
+    def test_patrol_timing_load_rejects_fifo_and_broken_link(self):
+        # 置き場が FIFO へ差し替えられると素の open は書き手待ち
+        # で止まり、壊れたリンクは「未測定」に化ける。どちらも
+        # MetricsError で止め、無い場合と通常の読み戻しは従来どおり
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "ledger.jsonl")
+            saved = os.path.join(tmp, "patrol-last.json")
+            self.assertIsNone(orina_metrics.load_patrol_timing(path))
+            os.mkfifo(saved)
+            with self.assertRaises(orina_metrics.MetricsError):
+                orina_metrics.load_patrol_timing(path)
+            os.unlink(saved)
+            os.symlink(os.path.join(tmp, "nope"), saved)
+            with self.assertRaises(orina_metrics.MetricsError):
+                orina_metrics.load_patrol_timing(path)
+            os.unlink(saved)
+            timing = {"steps": [
+                {"step": "listening", "acquisition_failures": 0,
+                 "error": ""}]}
+            orina_metrics.record_patrol_timing(path, timing, now=NOW)
+            self.assertEqual(
+                orina_metrics.load_patrol_timing(path)["measured_at"],
+                NOW.isoformat(timespec="seconds"))
+
     def test_cli_patrol_saves_timing_for_metrics(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "ledger.jsonl")
@@ -712,6 +998,130 @@ class TestOrinaMetrics(unittest.TestCase):
             self.assertEqual(coverage["steps_ok"], 1)
             self.assertEqual(coverage["steps_degraded"],
                              ["apt-updates"])
+
+    def test_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも metrics がその正常さで誤報率を
+        # 確定表示せず、設定を引き継いだ verify を先に出す
+        # (相対指定・既定設定の形でも同じ)
+        reactions = ["ok"] * 6 + ["fix"] * 3 + ["stop"] * 2
+
+        def seed(path):
+            for i, reaction in enumerate(reactions):
+                task_id = f"synthetic-{i}"
+                ledger.append(
+                    path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=policy.Decision(
+                        "boundary", "R-GUARDIAN-BURST",
+                        "synthetic", "synthetic"),
+                    result="observed", task_id=task_id)
+                feedback.record_reaction(
+                    path, task_id=task_id, reaction=reaction)
+
+        def tamper(path):
+            with open(path, encoding="utf-8") as f:
+                lines = f.readlines()
+            row = json.loads(lines[-1])
+            row["result"] = "tampered"
+            lines[-1] = json.dumps(
+                row, ensure_ascii=False) + "\n"
+            with open(path, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(
+                    home, "ledger.jsonl")
+                seed(default_ledger)
+                custom = os.path.join(
+                    tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w",
+                          encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら反応11件・誤報率6/11が出る
+                code, out, err = run(
+                    ["metrics", "--no-drill", "--json"])
+                self.assertEqual(code, 0, err)
+                payload = json.loads(out)
+                self.assertEqual(
+                    payload["real"]["reactions"]["reacted"], 11)
+                self.assertAlmostEqual(
+                    payload["real"]["reactions"]
+                    ["false_positive_rate"], 6 / 11)
+
+                tamper(custom)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(
+                    ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom,
+                             default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+                for argv, verify_tail in (
+                        (["metrics", "--no-drill"],
+                         "orina verify"),
+                        (["metrics", "--no-drill", "--json"],
+                         "orina verify"),
+                        (["metrics", "--no-drill",
+                          "--lang", "en"], "orina verify"),
+                        (["--config", config_path,
+                          "metrics", "--no-drill"],
+                         f"orina --config {config_path} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail),
+                        err)
+                    for word in ("誤報率", "false_positive",
+                                 "0.545"):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"),
+                          "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w",
+                          encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config,
+                     "metrics", "--no-drill"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
 
 
 if __name__ == "__main__":

@@ -213,7 +213,7 @@ class UnreachableOwnerDecisionTest(unittest.TestCase):
                        "ここに無い対処は実行しない",
                        "期限切れは案Aへ戻る",
                        "自動では緩めない",
-                       "誤報率の実測 (反応10件未満では率を出さない",
+                       "誤報率の実測 (反応10件以下では率を出さない",
                        "失効先インベントリの実物記入",
                        "バックアップ復元テストの実地実施",
                        "合成トレース演習の合格は実地の合格では"):
@@ -255,7 +255,7 @@ class UnreachableOwnerDecisionTest(unittest.TestCase):
                        "A response not on this list is not executed",
                        "fall back\n   to Option A",
                        "nothing is loosened\n   automatically",
-                       "no\n  rate is shown with fewer than 10 reactions",
+                       "no\n  rate is shown with 10 or fewer reactions",
                        "The real revocation inventory, filled in",
                        "A live backup restore test",
                        "Passing the synthetic-trace\n  exercise is not "

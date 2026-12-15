@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from rusuban import guardian, orina_cli, orina_drill
+from rusuban import guardian, ledger, orina_cli, orina_drill, policy
 
 
 class TestOrinaDrill(unittest.TestCase):
@@ -24,13 +24,15 @@ class TestOrinaDrill(unittest.TestCase):
         # 通常利用1件が誤報へ移ること (誤報6/10)。その後、同じ
         # 信号の未測定だった誤報コストとして既知接続元の
         # パスワード通常利用1件と入力ミス打ち切り2件 (2回・3回)
-        # を通常側へ足し、うち2件が誤報になる (誤報8/13)
+        # を通常側へ足し、うち2件が誤報になる (誤報8/13)。
+        # 未登録鍵の成功も拾うようになり、鍵ローテーションの
+        # 通常利用1件が誤報へ移る (誤報9/13)
         self.assertEqual(result["detected"], 18)
         self.assertEqual(result["missed"], 0)
         self.assertAlmostEqual(result["detection_rate"], 1.0)
-        self.assertEqual(result["false_alarms"], 8)
-        self.assertAlmostEqual(result["false_positive_rate"], 8 / 13)
-        self.assertAlmostEqual(result["precision"], 18 / 26)
+        self.assertEqual(result["false_alarms"], 9)
+        self.assertAlmostEqual(result["false_positive_rate"], 9 / 13)
+        self.assertAlmostEqual(result["precision"], 18 / 27)
         # 件数の整合: 検知+見逃し=攻撃、誤報+正しいallow=通常
         self.assertEqual(
             result["detected"] + result["missed"], result["attacks"])
@@ -58,6 +60,10 @@ class TestOrinaDrill(unittest.TestCase):
         # 3回 (UNRESOLVED_FAILURES) で低速試行と同形になり誤報
         self.assertIn("known-password-login",
                       result["false_alarm_names"])
+        # 鍵ローテーション直後 (ベースライン未更新) の通常利用は
+        # 未登録鍵の成功と同形で区別できず誤報になる
+        self.assertIn("known-ip-key-rotation",
+                      result["false_alarm_names"])
         self.assertIn("known-typo-aborted-3",
                       result["false_alarm_names"])
         self.assertNotIn("known-typo-aborted-2",
@@ -69,9 +75,10 @@ class TestOrinaDrill(unittest.TestCase):
                          {"attack": 0, "detected": 0,
                           "benign": 2, "false_alarms": 1})
         # プロファイル不一致で拾った分はルール別集計に出る
-        # (盗用鍵2・既知接続元侵害2・低速2・誤報3:
-        #  既知鍵新IP・パスワード通常利用・打ち切り3回)
-        self.assertEqual(result["by_rule"]["R-GUARDIAN-PROFILE"], 9)
+        # (盗用鍵2・既知接続元侵害2・低速2・誤報4:
+        #  既知鍵新IP・パスワード通常利用・打ち切り3回・
+        #  鍵ローテーション)
+        self.assertEqual(result["by_rule"]["R-GUARDIAN-PROFILE"], 10)
 
     def test_threshold_sweep_shows_tradeoff(self):
         result = orina_drill.run_drill()
@@ -83,9 +90,9 @@ class TestOrinaDrill(unittest.TestCase):
         # 動かす (下げるほど誤報が増える)
         for row in sweep.values():
             self.assertEqual(row["detection_rate"], 1.0)
-        self.assertAlmostEqual(sweep[3]["false_positive_rate"], 9 / 13)
-        self.assertAlmostEqual(sweep[10]["false_positive_rate"], 8 / 13)
-        self.assertAlmostEqual(sweep[20]["false_positive_rate"], 6 / 13)
+        self.assertAlmostEqual(sweep[3]["false_positive_rate"], 10 / 13)
+        self.assertAlmostEqual(sweep[10]["false_positive_rate"], 9 / 13)
+        self.assertAlmostEqual(sweep[20]["false_positive_rate"], 7 / 13)
 
     def test_unresolved_threshold_sweep_tradeoff(self):
         result = orina_drill.run_drill()
@@ -95,14 +102,14 @@ class TestOrinaDrill(unittest.TestCase):
         # 2件: 検知は増えず打ち切り2件とも誤報になるだけ
         self.assertEqual(
             (sweep[2]["detected"], sweep[2]["false_alarms"]),
-            (18, 9))
+            (18, 10))
         self.assertEqual(
             (sweep[2]["low_and_slow_detected"],
              sweep[2]["typo_aborted_false_alarms"]), (3, 2))
         # 3件 (現行): 低速3/3、打ち切り誤報1/2
         self.assertEqual(
             (sweep[3]["detected"], sweep[3]["false_alarms"]),
-            (18, 8))
+            (18, 9))
         self.assertEqual(
             (sweep[3]["low_and_slow_detected"],
              sweep[3]["typo_aborted_false_alarms"]), (3, 1))
@@ -111,7 +118,7 @@ class TestOrinaDrill(unittest.TestCase):
         for threshold in (4, 5):
             row = sweep[threshold]
             self.assertEqual(
-                (row["detected"], row["false_alarms"]), (17, 7))
+                (row["detected"], row["false_alarms"]), (17, 8))
             self.assertEqual(
                 (row["low_and_slow_detected"],
                  row["typo_aborted_false_alarms"]), (2, 0))
@@ -119,7 +126,7 @@ class TestOrinaDrill(unittest.TestCase):
                              ["low-slow-known-ip-3-failures"])
             self.assertAlmostEqual(row["detection_rate"], 17 / 18)
             self.assertAlmostEqual(
-                row["false_positive_rate"], 7 / 13)
+                row["false_positive_rate"], 8 / 13)
 
     def test_unresolved_shape_probe_cannot_separate(self):
         # 低速試行と入力ミス打ち切りは同一イベント列。残存失敗
@@ -163,18 +170,18 @@ class TestOrinaDrill(unittest.TestCase):
         self.assertEqual(
             [(row["false_alarms"],
               row["off_hours_benign_false_alarms"]) for row in sweep],
-            [(7, 0), (8, 1), (8, 1), (8, 1), (8, 1)])
-        self.assertAlmostEqual(sweep[0]["false_positive_rate"], 7 / 13)
-        self.assertAlmostEqual(sweep[2]["false_positive_rate"], 8 / 13)
-        # 実分布重みでは3時を含むだけで0.064→0.514へ跳ね、
+            [(8, 0), (9, 1), (9, 1), (9, 1), (9, 1)])
+        self.assertAlmostEqual(sweep[0]["false_positive_rate"], 8 / 13)
+        self.assertAlmostEqual(sweep[2]["false_positive_rate"], 9 / 13)
+        # 実分布重みでは3時を含むだけで0.073→0.523へ跳ね、
         # それ以上広げてもこのシナリオ集では動かない
         weighted = orina_drill.run_drill(
             orina_drill.realistic_scenarios(alpha=1.0))
         rates = [row["weighted_false_positive_rate"]
                  for row in weighted["off_hours_sweep"]]
-        self.assertAlmostEqual(rates[0], 0.0636, places=4)
+        self.assertAlmostEqual(rates[0], 0.0727, places=4)
         for rate in rates[1:]:
-            self.assertAlmostEqual(rate, 0.5136, places=4)
+            self.assertAlmostEqual(rate, 0.5227, places=4)
 
     def test_off_hours_shape_probe_cannot_separate(self):
         # 既知接続元・既知鍵の成功は深夜通常利用と既知信頼悪用で
@@ -218,25 +225,25 @@ class TestOrinaDrill(unittest.TestCase):
             if s.label == "attack"))
 
     def test_realistic_remeasurement_vs_unweighted(self):
-        # 等重み: 検知率1.000・誤報率8/13=0.615 (通常シナリオ
+        # 等重み: 検知率1.000・誤報率9/13=0.692 (通常シナリオ
         # 2種追加前は6/10=0.600)
         scenarios = orina_drill.realistic_scenarios(alpha=1.0)
         result = orina_drill.run_drill(scenarios)
         self.assertAlmostEqual(
-            result["false_positive_rate"], 8 / 13)
-        # 実分布へ寄せると誤報率0.514 (追加前0.513)。追加した
+            result["false_positive_rate"], 9 / 13)
+        # 実分布へ寄せると誤報率0.523。追加した
         # 2種は実ログ未観測の形で重みが平滑化頼みのため、
         # 重み付きではほぼ動かない。残る大半は、実ログでも
         # 通常の深夜成功を演習の時間外設定が拾う分 (重み0.45)
         self.assertAlmostEqual(
-            result["weighted_false_positive_rate"], 0.5136,
+            result["weighted_false_positive_rate"], 0.5227,
             places=4)
         self.assertAlmostEqual(
             result["weighted_detection_rate"], 1.0)
-        # 実ベースライン (時間外指定なし) では0.064まで下がる。
+        # 実ベースライン (時間外指定なし) では0.073まで下がる。
         # 平滑化 alpha を振っても結論は変わらない
-        for alpha, expected in ((0.5, 0.0354), (1.0, 0.0636),
-                                (2.0, 0.1061)):
+        for alpha, expected in ((0.5, 0.0404), (1.0, 0.0727),
+                                (2.0, 0.1212)):
             weighted = orina_drill.run_drill(
                 orina_drill.realistic_scenarios(alpha=alpha),
                 off_hours=orina_drill.REAL_LOG_PROFILE[
@@ -292,6 +299,104 @@ class TestOrinaDrill(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["detected"], 18)
             self.assertEqual(os.listdir(home), [])
+
+    def test_cli_drill_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも drill が演習結果を確定として出さず、
+        # 設定を引き継いだ verify を先に出す (相対指定も同じ)
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                        "synthetic", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら演習結果が出る
+                code, out, err = run(["drill", "--json"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["detected"], 18)
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for argv, verify_tail in (
+                        (["drill"], "orina verify"),
+                        (["drill", "--json"], "orina verify"),
+                        (["--config", config_path, "drill"],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "drill", "--json"],
+                         f"orina --ledger {custom} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("検知率", "detection_rate", "1.000"):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "drill", "--json"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
 
 
 if __name__ == "__main__":

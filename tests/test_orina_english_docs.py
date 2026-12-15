@@ -44,7 +44,7 @@ class OrinaEnglishDocsTest(unittest.TestCase):
             self.assertIn("Raw IP addresses", text)
             self.assertIn("hashes and\n  counts", text.replace(
                 "hashes and counts", "hashes and\n  counts"))
-            self.assertIn("at least 10", text)
+            self.assertIn("more than 10", text)
 
     def test_every_cli_subcommand_is_documented(self):
         cli = _read("rusuban", "orina_cli.py")
@@ -409,6 +409,97 @@ class OrinaEnglishDocsTest(unittest.TestCase):
             with contextlib.redirect_stderr(err):
                 with self.assertRaises(SystemExit, msg=command):
                     orina_cli.build_parser().parse_args([command])
+
+    def test_readme_and_quickstart_commands_match_help(self):
+        # README・英語README・日英クイックスタートに書かれた
+        # orina コマンドは、トップレベル --help の一覧の内側
+        # だけにし、字下げ・フェンス・文中引用の例はすべて
+        # 実パーサで解釈できる形にする (無いコマンド・引数・
+        # 選択肢外の値を案内したら落ちる)。例は実行せず
+        # 引数解析だけを通す (外部作用は起こさない)。
+        # react の模式形は英語版と同じく orina を付けない
+        # `react <8字コード> ok|fix|stop` と書き、そのまま
+        # 打てるコマンドとは区別する
+        import argparse
+        import contextlib
+        import io
+        import shlex
+        import sys
+
+        sys.path.insert(0, ROOT)
+        from rusuban import orina_cli
+
+        parser = orina_cli.build_parser()
+        subparsers = next(
+            action for action in parser._actions
+            if isinstance(action, argparse._SubParsersAction))
+        commands = list(subparsers.choices)
+        self.assertGreaterEqual(len(commands), 6)
+        all_options = set()
+
+        def collect(p):
+            for action in p._actions:
+                all_options.update(action.option_strings)
+                if isinstance(action, argparse._SubParsersAction):
+                    for sub in action.choices.values():
+                        collect(sub)
+
+        collect(parser)
+
+        docs = {
+            "README.md": _read("README.md"),
+            "docs/orina-readme-en.md": self.readme,
+            "docs/orina-quickstart.md": _read(
+                "docs", "orina-quickstart.md"),
+            "docs/orina-quickstart-en.md": self.quickstart,
+        }
+        for name, text in docs.items():
+            for command in re.findall(r"\borina ([a-z][a-z-]*)",
+                                      text):
+                self.assertIn(command, commands,
+                              f"{name}: {command}")
+            examples = []
+            in_fence = False
+            for line in text.splitlines():
+                if line.startswith("```"):
+                    in_fence = not in_fence
+                    continue
+                if in_fence or line.startswith("    "):
+                    examples.append(line.strip())
+            examples += re.findall(r"`([^`\n]+)`", text)
+            seen = set()
+            checked = 0
+            for example in examples:
+                for part in example.split("&&"):
+                    try:
+                        tokens = shlex.split(part.strip(),
+                                             comments=True)
+                    except ValueError:
+                        continue
+                    if (not tokens or tokens[0] != "orina"
+                            or len(tokens) == 1):
+                        continue
+                    err = io.StringIO()
+                    try:
+                        with contextlib.redirect_stderr(err):
+                            args = parser.parse_args(tokens[1:])
+                    except SystemExit:
+                        self.fail(
+                            f"{name} の例が実コマンドと合わない: "
+                            f"{example!r} "
+                            f"({err.getvalue().strip()})")
+                    seen.add(args.command)
+                    checked += 1
+            self.assertGreaterEqual(checked, 2, name)
+            if "quickstart" in name:
+                # クイックスタートは全コマンドの例を持つ
+                self.assertEqual(seen, set(commands), name)
+                # 文中に出る --flag も実在する引数だけ
+                for flag in re.findall(r"--[a-z][a-z0-9-]*", text):
+                    self.assertIn(flag, all_options,
+                                  f"{name}: {flag}")
+            else:
+                self.assertIn("init", seen, name)
 
     def test_links_resolve_and_readme_points_here(self):
         for target in re.findall(r"\]\(([^)]+)\)", self.both):

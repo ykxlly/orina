@@ -7,7 +7,7 @@ import unittest
 
 from datetime import datetime, timedelta, timezone
 
-from rusuban import orina_cli, orina_dashboard
+from rusuban import guardian, ledger, orina_cli, orina_dashboard, policy
 from rusuban import orina_incident_drill as drill
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -545,6 +545,108 @@ class TestIncidentDrill(unittest.TestCase):
             payload = json.loads(out.getvalue())
             self.assertEqual(payload["scenarios"], 27)
             self.assertFalse(os.path.exists(home))
+
+    def test_cli_incident_drill_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でも incident-drill が演習結果を確定として
+        # 出さず、設定を引き継いだ verify を先に出す (相対指定も同じ)
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                        "synthetic", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら演習結果が出る
+                code, out, err = run(["incident-drill", "--json"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["scenarios"], 27)
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for argv, verify_tail in (
+                        (["incident-drill"], "orina verify"),
+                        (["incident-drill", "--json"], "orina verify"),
+                        (["incident-drill", "--lang", "en"],
+                         "orina verify"),
+                        (["--config", config_path, "incident-drill"],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "incident-drill",
+                          "--json"],
+                         f"orina --ledger {custom} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("scenarios", "passed", "27"):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "incident-drill",
+                     "--json"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
 
 
 if __name__ == "__main__":

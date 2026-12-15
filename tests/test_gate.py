@@ -1396,6 +1396,20 @@ class LedgerTailTest(unittest.TestCase):
         self.calls.append(_op)
         return {"ok": True}
 
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO が無い環境")
+    def test_read_all_fifo_and_broken_link_do_not_pass_as_empty(self):
+        # FIFO への素の open は書き手待ちで止まり、壊れたリンクは
+        # exists が False で空の台帳に化けていた。どちらも即座に
+        # 壊れているとして止め、まだ無い記録先だけ空で返す
+        self.assertEqual(ledger.read_all(self.path), [])
+        os.mkfifo(self.path)
+        with self.assertRaises(ValueError):
+            ledger.read_all(self.path)
+        os.unlink(self.path)
+        os.symlink(os.path.join(self.dir, "gone"), self.path)
+        with self.assertRaises(ValueError):
+            ledger.read_all(self.path)
+
     def test_broken_tail_blocks_before_handler(self):
         # 改行で終わらない末尾へ追記すると前の行とくっつき、
         # hash の合わない末尾では prev_hash が genesis:unhashed
@@ -2427,3 +2441,52 @@ class LedgerTailTest(unittest.TestCase):
         with open(missing, "w", encoding="utf-8"):
             pass
         self.assertEqual(ledger.stats(missing)["rows"], 0)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO が無い環境")
+    def test_unpinned_tail_prefix_read_does_not_hang_on_fifo(self):
+        # 接頭辞照合の再オープンは、確認後に台帳が FIFO へ
+        # 差し替えられても書き手待ちで止まらず不一致で返す
+        import hashlib
+        result = {"current_rows": 5, "rows": 3, "ledger_ok": True}
+        fields = {"byte_offset": 10,
+                  "prefix_sha256": hashlib.sha256(
+                      b"0123456789").hexdigest()}
+        fifo = os.path.join(self.dir, "swapped.jsonl")
+        os.mkfifo(fifo)
+        tail = ledger._unpinned_tail(result, fifo, fields)
+        self.assertIsNone(tail["rows"])
+        self.assertEqual(tail["reason"], "checkpoint_prefix_mismatch")
+        broken = os.path.join(self.dir, "broken.jsonl")
+        os.symlink(os.path.join(self.dir, "missing.jsonl"), broken)
+        tail = ledger._unpinned_tail(result, broken, fields)
+        self.assertIsNone(tail["rows"])
+        self.assertEqual(tail["reason"], "checkpoint_prefix_mismatch")
+        regular = os.path.join(self.dir, "regular.jsonl")
+        with open(regular, "wb") as f:
+            f.write(b"0123456789abcdef")
+        tail = ledger._unpinned_tail(result, regular, fields)
+        self.assertEqual((tail["rows"], tail["reason"]), (2, None))
+
+    def test_read_all_caps_oversized_line_and_hides_content(self):
+        # 改行の無い巨大な1行・上限超えの行・不正UTF-8/JSONは
+        # 全部メモリへ溜めず、中身を出さずに壊れているとして止める
+        huge = os.path.join(self.dir, "huge.jsonl")
+        with open(huge, "wb") as f:
+            f.write(b'{"x":"' + b"a" * (ledger._MAX_LINE_BYTES + 1) + b'"}')
+        with self.assertRaises(ValueError) as ctx:
+            ledger.read_all(huge)
+        self.assertNotIn("aaa", str(ctx.exception))
+        lined = os.path.join(self.dir, "lined.jsonl")
+        with open(lined, "wb") as f:
+            f.write(b'{"ok":1}\n{"x":"' + b"b" * (ledger._MAX_LINE_BYTES + 1) + b'"}\n')
+        with self.assertRaises(ValueError):
+            ledger.read_all(lined)
+        bad = os.path.join(self.dir, "bad.jsonl")
+        with open(bad, "wb") as f:
+            f.write(b'{"ok":1}\n\xff\xfe\n')
+        with self.assertRaises(ValueError):
+            ledger.read_all(bad)
+        good = os.path.join(self.dir, "good.jsonl")
+        with open(good, "wb") as f:
+            f.write(b'{"ok":1}\n\n{"ok":2}')
+        self.assertEqual(ledger.read_all(good), [{"ok": 1}, {"ok": 2}])

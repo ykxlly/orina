@@ -7,12 +7,15 @@ allow は未ラベル)、形の崩れた行と壊れた台帳では部分的な 
 """
 import csv
 import io
+import json
 import os
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
-from rusuban import feedback, guardian, ledger, orina_cli, orina_export
+from rusuban import (feedback, guardian, ledger, orina_cli,
+                    orina_export, policy)
 
 
 def _obs(task_id, verdict, rule_id, detail, target="0123456789abcdef"):
@@ -98,6 +101,46 @@ class OrinaExportTest(unittest.TestCase):
             with self.assertRaises(orina_export.ExportError):
                 orina_export.render_csv([row])
 
+    def test_deny_and_unknown_stop_whole_export_with_counts(self):
+        # deny / 判定不明が混ざったら一部だけ落とさず全体を止め、
+        # 分類と件数だけを出す。生の判定文字列は出さない
+        rows = [
+            _obs("g1", "allow", "R-GUARDIAN-KNOWN", _detail()),
+            _obs("g2", "deny", "R-GUARDIAN-BURST", _detail()),
+            _obs("g3", "???", "R-GUARDIAN-BURST", _detail()),
+            _obs("g4", None, "R-GUARDIAN-BURST", _detail()),
+        ]
+        with self.assertRaises(orina_export.ExportError) as ctx:
+            orina_export.render_csv(rows)
+        self.assertIn("deny 1 件", str(ctx.exception))
+        self.assertIn("判定不明 2 件", str(ctx.exception))
+        self.assertNotIn("???", str(ctx.exception))
+        # CLI でも部分CSVファイルを作らず、標準出力にも出さない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            for verdict in ("allow", "deny", "???"):
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=policy.Decision(
+                        verdict, "R-GUARDIAN-BURST", "synthetic",
+                        "synthetic"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail=_detail())
+            dest = os.path.join(tmp, "aggregates.csv")
+            out, err = io.StringIO(), io.StringIO()
+            code = orina_cli.main(
+                ["--ledger", ledger_path, "export-csv",
+                 "--out", dest], out=out, err=err)
+            self.assertEqual(code, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertFalse(os.path.exists(dest))
+            self.assertIn("deny 1 件", err.getvalue())
+            self.assertIn("判定不明 1 件", err.getvalue())
+            self.assertNotIn("???", err.getvalue())
+
     def test_ledger_round_trip_and_broken_chain(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger_path = os.path.join(tmp, "ledger.jsonl")
@@ -123,6 +166,145 @@ class OrinaExportTest(unittest.TestCase):
                 f.write('{"broken": true}\n')
             with self.assertRaises(orina_export.ExportError):
                 orina_export.export_from_ledger(ledger_path)
+
+    def test_tampered_last_line_exports_no_partial_csv(self):
+        # verify が失敗する台帳では、壊れた行より前の観測だけを
+        # 正常な集計として出さない (標準出力・ファイルとも)
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            for i in range(3):
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=policy.Decision(
+                        "boundary", "R-GUARDIAN-BURST", "synthetic",
+                        "synthetic"),
+                    input_text=f"canonical{i}",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail=_detail())
+            self.assertEqual(
+                orina_export.export_from_ledger(ledger_path)[1], 3)
+            with open(ledger_path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            row = json.loads(lines[-1])
+            row["result"] = "tampered"
+            lines[-1] = json.dumps(row, ensure_ascii=False)
+            with open(ledger_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+            self.assertFalse(ledger.verified_rows(ledger_path)[0])
+            with open(ledger_path, "rb") as f:
+                before = f.read()
+            dest = os.path.join(tmp, "aggregates.csv")
+            for argv in (["--ledger", ledger_path, "export-csv"],
+                         ["--ledger", ledger_path, "export-csv",
+                          "--out", dest]):
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(argv, out=out, err=err)
+                self.assertEqual(code, 1)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn("台帳チェーンが壊れている",
+                              err.getvalue())
+            self.assertFalse(os.path.exists(dest))
+            with open(ledger_path, "rb") as f:
+                self.assertEqual(f.read(), before)
+
+    def test_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常でもその観測を正常な集計として出さず
+        # verify を先に出す (相対指定・明示設定の形でも同じ)
+        saved = os.environ.pop("ORINA_HOME", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                for i in range(3):
+                    ledger.append(
+                        default_ledger, tier="light",
+                        source=guardian.SOURCE, actor=guardian.ACTOR,
+                        action=guardian.ACTION,
+                        decision=policy.Decision(
+                            "boundary", "R-GUARDIAN-BURST",
+                            "synthetic", "synthetic"),
+                        input_text=f"canonical{i}",
+                        target="0123456789abcdef", result="observed",
+                        policy_version=policy.POLICY_VERSION,
+                        detail=_detail())
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": custom}, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら観測3件を書き出す
+                code, out, err = run(["export-csv"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(out.count("\n"), 4)
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+                dest = os.path.join(tmp, "aggregates.csv")
+                for argv, verify_tail in (
+                        (["export-csv"], "orina verify"),
+                        (["export-csv", "--out", dest],
+                         "orina verify"),
+                        (["--config", config_path, "export-csv"],
+                         f"orina --config {config_path} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "")
+                    self.assertIn("台帳チェーンが壊れている", err)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                self.assertFalse(os.path.exists(dest))
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump({"ledger": "led.jsonl"}, f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "export-csv"])
+                self.assertEqual(code, 1)
+                self.assertEqual(out, "")
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+        finally:
+            if saved is None:
+                os.environ.pop("ORINA_HOME", None)
+            else:
+                os.environ["ORINA_HOME"] = saved
 
     def test_cli_stdout_and_out_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +342,35 @@ class OrinaExportTest(unittest.TestCase):
                 os.path.join(tmp, "none.jsonl"))
             self.assertEqual(count, 0)
             self.assertEqual(text.count("\n"), 1)
+
+    def test_write_csv_fsyncs_file_then_parent_dir(self):
+        # 本体 fsync だけでは新規ファイルのディレクトリ登録が
+        # クラッシュで消えうる。親固定の失敗は成功にしない
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.csv")
+            events, real = [], os.fsync
+            def recording(fd):
+                kind = ("dir" if stat.S_ISDIR(os.fstat(fd).st_mode)
+                        else "file")
+                events.append(f"fsync:{kind}")
+                return real(fd)
+            with mock.patch.object(os, "fsync", recording):
+                orina_export.write_csv(path, "a,b\n1,2\n")
+            self.assertEqual(events, ["fsync:file", "fsync:dir"])
+            self.assertEqual(
+                stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            path2 = os.path.join(d, "b.csv")
+            calls = [0]
+            def failing_dir(fd):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("boom " + path2)
+                return real(fd)
+            with mock.patch.object(os, "fsync", failing_dir):
+                with self.assertRaises(OSError) as ctx:
+                    orina_export.write_csv(path2, "a,b\n")
+            self.assertNotIn(path2, str(ctx.exception))
+            self.assertTrue(os.path.exists(path2))
 
 
 if __name__ == "__main__":
