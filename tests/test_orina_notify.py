@@ -12,7 +12,8 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from rusuban import (feedback, guardian, ledger, orina_cli,
+from rusuban import (approval_cards, feedback, gate, guardian,
+                    ledger, orina_cli,
                     orina_incident_drill, orina_notify)
 from rusuban import (orina_patrol, orina_restore_record,
                      orina_revocation, policy)
@@ -64,6 +65,67 @@ class OrinaNotifyTest(unittest.TestCase):
         self.assertEqual(payload["draft"], "")
         self.assertEqual(payload["pending"], 0)
         self.assertFalse(payload["sent"])
+
+    def test_unknown_verdict_pending_draft_and_reaction(self):
+        # 判定が読めない観測だけでも未反応・下書き・経過日数へ
+        # unknown として出し、沈黙しない。巡回の繰り返しは
+        # boundary と同じく集約し、反応で消える
+        ts = "2026-12-10T04:23:00+09:00"
+        rows = [
+            _row(guardian.ACTION, "allow", "R-GUARDIAN-KNOWN",
+                 "a1", ts=ts),
+            _row(guardian.ACTION, "boundary", "R-GUARDIAN-BURST",
+                 "b1", ts=ts),
+            _row(orina_patrol.ACTION, "deny", "R-ORINA-X",
+                 "d1", ts=ts),
+            _row(guardian.ACTION, "???", "R-GUARDIAN-BURST",
+                 "u1", ts=ts),
+            _row(orina_patrol.ACTION, None,
+                 "R-ORINA-SECRET-PERMS", "u2",
+                 {"subject": "secret:x"}, ts=ts),
+            _row(orina_patrol.ACTION, "",
+                 "R-ORINA-SECRET-PERMS", "u3",
+                 {"subject": "secret:x"}, ts=ts),
+        ]
+        items = orina_notify.pending_findings(rows)
+        self.assertEqual(
+            [(i["verdict"], i["task_id"], i["repeats"])
+             for i in items],
+            [("deny", "d1", 1), ("unknown", "u1", 1),
+             ("unknown", "u3", 2), ("boundary", "b1", 1)])
+        # 判定不明はルール名だけでプレイブック場面へ案内しない
+        self.assertTrue(all(
+            not i["playbook_scenes"] for i in items
+            if i["verdict"] == "unknown"))
+        age = orina_notify.pending_age_summary(items, NOW)
+        self.assertEqual(age["unknown"]["count"], 2)
+        self.assertEqual(age["unknown"]["oldest_age_days"], 1)
+        for lang, header in (
+                ("ja", "未反応の観測が4件ある (boundary 1 / "
+                       "deny 1 / unknown 2)"),
+                ("en", "4 unreacted observations (boundary 1 / "
+                       "deny 1 / unknown 2)")):
+            payload = orina_notify.build_draft(
+                rows, now=NOW, lang=lang)
+            self.assertEqual(
+                (payload["pending"], payload["boundary"],
+                 payload["deny"], payload["unknown"]),
+                (4, 1, 1, 2))
+            self.assertIn(header, payload["draft"])
+            self.assertIn("[unknown]", payload["draft"])
+            self.assertFalse(payload["sent"])
+        # unknown だけでも下書きができ、反応でその分は消える
+        unknown_only = rows[3:]
+        self.assertEqual(
+            orina_notify.build_draft(
+                unknown_only, now=NOW)["pending"], 2)
+        reacted = unknown_only + [
+            _row(feedback.FEEDBACK_ACTION, "allow", "R-FEEDBACK",
+                 "u1", result="ok")]
+        self.assertEqual(
+            [(i["verdict"], i["task_id"]) for i in
+             orina_notify.pending_findings(reacted)],
+            [("unknown", "u3")])
 
     def test_reacted_excluded_and_patrol_repeats_grouped(self):
         rows = [
@@ -2504,7 +2566,7 @@ class OrinaNotifyTest(unittest.TestCase):
             "ja": {
                 "findings": (
                     "Orina: 未反応の観測が{n}件ある "
-                    "(boundary {b} / deny {d})。"
+                    "(boundary {b} / deny {d} / unknown 0)。"
                     "記録のみで、遮断・設定変更はしていない。"),
                 "maintenance": (
                     "Orina: 未反応の観測はないが、保守要対応が"
@@ -2514,12 +2576,12 @@ class OrinaNotifyTest(unittest.TestCase):
                            "maintenance": "保守要対応",
                            "both": "保守要対応"},
                 "count": "未反応の観測が{n}件ある "
-                         "(boundary {b} / deny {d})",
+                         "(boundary {b} / deny {d} / unknown 0)",
             },
             "en": {
                 "findings": (
                     "Orina: {n} unreacted observations "
-                    "(boundary {b} / deny {d}). Recording only: "
+                    "(boundary {b} / deny {d} / unknown 0). Recording only: "
                     "nothing was blocked and no settings were "
                     "changed."),
                 "maintenance": (
@@ -2532,7 +2594,7 @@ class OrinaNotifyTest(unittest.TestCase):
                                "Maintenance needing attention",
                            "both": "Maintenance needing attention"},
                 "count": "{n} unreacted observations "
-                         "(boundary {b} / deny {d})",
+                         "(boundary {b} / deny {d} / unknown 0)",
             },
         }
         for lang in ("ja", "en"):
@@ -3938,14 +4000,15 @@ class OrinaNotifyTest(unittest.TestCase):
 
     def _assert_pending_counts(self, payload, lang, limit, key):
         counts = tuple(payload[name] for name in
-                       ("pending", "boundary", "deny", "shown"))
+                       ("pending", "boundary", "deny", "unknown",
+                        "shown"))
         for value in counts:
             self.assertIs(type(value), int, key)
             self.assertGreaterEqual(value, 0, key)
-        pending, boundary, deny, shown = counts
+        pending, boundary, deny, unknown, shown = counts
         # 内訳の合計は未反応の総数と一致し、表示分は総数と
         # 表示上限のどちらも超えない。
-        self.assertEqual(boundary + deny, pending, key)
+        self.assertEqual(boundary + deny + unknown, pending, key)
         self.assertLessEqual(shown, pending, key)
         self.assertLessEqual(shown, limit, key)
         lines = payload["draft"].split("\n") \
@@ -3955,22 +4018,28 @@ class OrinaNotifyTest(unittest.TestCase):
             if line.startswith("- [boundary] "))
         shown_deny = sum(
             1 for line in lines if line.startswith("- [deny] "))
-        self.assertEqual(shown_boundary + shown_deny, shown, key)
+        shown_unknown = sum(
+            1 for line in lines if line.startswith("- [unknown] "))
+        self.assertEqual(
+            shown_boundary + shown_deny + shown_unknown, shown, key)
         self.assertLessEqual(shown_boundary, boundary, key)
         self.assertLessEqual(shown_deny, deny, key)
+        self.assertLessEqual(shown_unknown, unknown, key)
         if pending:
             pattern = (
                 r"未反応の観測が(\d+)件ある "
-                r"\(boundary (\d+) / deny (\d+)\)"
+                r"\(boundary (\d+) / deny (\d+) / unknown (\d+)\)"
                 if lang == "ja" else
                 r"(\d+) unreacted observations "
-                r"\(boundary (\d+) / deny (\d+)\)")
+                r"\(boundary (\d+) / deny (\d+) / unknown (\d+)\)")
             found = re.findall(pattern, payload["draft"])
             self.assertEqual(
-                found, [(str(pending), str(boundary), str(deny))],
+                found, [(str(pending), str(boundary), str(deny),
+                         str(unknown))],
                 key)
         else:
-            self.assertEqual((boundary, deny, shown), (0, 0, 0), key)
+            self.assertEqual(
+                (boundary, deny, unknown, shown), (0, 0, 0, 0), key)
             self.assertNotIn("(boundary ", payload["draft"], key)
         self.assertLessEqual(len(payload["draft"]),
                              orina_notify.DISCORD_MAX_CHARS, key)
@@ -4030,7 +4099,7 @@ class OrinaNotifyTest(unittest.TestCase):
                         payload = orina_notify.build_draft(
                             rows, now=NOW, lang=lang, limit=limit,
                             **kwargs)
-                        pending, boundary, deny, shown = \
+                        pending, boundary, deny, unknown, shown = \
                             self._assert_pending_counts(
                                 payload, lang, limit, key)
                         if not pending:
@@ -4099,7 +4168,7 @@ class OrinaNotifyTest(unittest.TestCase):
                     payload = orina_notify.build_draft(
                         rows, now=NOW, lang=lang, limit=limit,
                         **kwargs)
-                    pending, boundary, deny, shown = \
+                    pending, boundary, deny, unknown, shown = \
                         self._assert_pending_counts(
                             payload, lang, limit, key)
                     self.assertEqual((pending, boundary, deny),
@@ -4126,7 +4195,7 @@ class OrinaNotifyTest(unittest.TestCase):
                 restore_record=_fresh_record("2026-09-01"),
                 revocation_inventory=inventory)
             for payload in (plain, capped):
-                pending, boundary, deny, shown = \
+                pending, boundary, deny, unknown, shown = \
                     self._assert_pending_counts(
                         payload, lang, orina_notify.MAX_LIMIT, lang)
                 self.assertEqual((pending, boundary, deny),
@@ -4139,14 +4208,14 @@ class OrinaNotifyTest(unittest.TestCase):
             self.assertEqual(
                 self._assert_pending_counts(
                     quiet, lang, 1, (lang, "maintenance_only")),
-                (0, 0, 0, 0), lang)
+                (0, 0, 0, 0, 0), lang)
             self.assertTrue(quiet["draft"], lang)
             empty = orina_notify.build_draft(
                 [], now=NOW, lang=lang, limit=1)
             self.assertEqual(
                 self._assert_pending_counts(
                     empty, lang, 1, (lang, "empty")),
-                (0, 0, 0, 0), lang)
+                (0, 0, 0, 0, 0), lang)
             self.assertEqual(empty["draft"], "", lang)
 
     def _assert_task_ids_shown_once(self, payload, expected, key):
@@ -4328,14 +4397,15 @@ class OrinaNotifyTest(unittest.TestCase):
         self.assertEqual(
             list(payload),
             ["draft", "draft_sha256", "pending", "shown",
-             "boundary", "deny",
+             "boundary", "deny", "unknown",
              "sent", "lang", "playbook", "maintenance",
              "renotify", "incident_drill"], key)
         self.assertIs(type(payload["draft"]), str, key)
         self.assertEqual(payload["draft_sha256"],
                          orina_notify.draft_digest(payload["draft"]),
                          key)
-        for field in ("pending", "shown", "boundary", "deny"):
+        for field in ("pending", "shown", "boundary", "deny",
+                      "unknown"):
             self.assertIs(type(payload[field]), int, (key, field))
         self.assertIs(payload["sent"], False, key)
         self.assertEqual(payload["lang"], lang, key)
@@ -4480,6 +4550,9 @@ class OrinaNotifyTest(unittest.TestCase):
                 # ready でなければ待つ形は null で併記される
                 self.assertIsNone(
                     payload.pop("waiting_for_boundary"), lang)
+                # 置き場つき react は下書きが無ければ空で併記される
+                self.assertEqual(
+                    payload.pop("local_react_commands"), [], lang)
                 self.assertIs(delivery["sent"], False, lang)
                 self.assertEqual(list(delivery["channels"]),
                                  ["discord", "line"], lang)
@@ -4963,6 +5036,100 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
             self.assertNotIn("synthetic-token",
                              json.dumps(failed[0]))
 
+    def test_cli_notify_send_handler_failure_reconcile_failed(self):
+        # 実作用配線53: 送信handler失敗でカード消費済み・台帳
+        # intent+failed・reconcile分類 failed が一致し、新カード
+        # 承認なしの再送では handler が増えない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                "初出の接続元は境界扱いで記録し、遮断はしない",
+                "attempts=1")
+            ledger.append(
+                ledger_path, tier="light", source=guardian.SOURCE,
+                actor=guardian.ACTOR, action=guardian.ACTION,
+                decision=decision, input_text="canonical",
+                target="0123456789abcdef", result="observed",
+                policy_version=policy.POLICY_VERSION,
+                detail={"attempts": 1, "successes": 0,
+                        "failures": 1, "invalid_users": 0})
+            config_path = os.path.join(tmp, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump({"discord_webhook_url": self.URL}, f)
+            payload = orina_notify.draft_from_ledger(ledger_path)
+            cards_path = os.path.join(tmp, "approval_cards.json")
+            calls = []
+            original = orina_notify.send_discord_webhook
+
+            def failing(draft, url):
+                calls.append(draft)
+                raise orina_notify.NotifyDeliveryError(
+                    "Discord webhook 送信失敗 (HTTP 503) "
+                    "secret-handler-boom",
+                    kind="server_error", status=503, attempts=1)
+
+            def send(*extra):
+                out, err = io.StringIO(), io.StringIO()
+                return orina_cli.main(
+                    ["--config", config_path, "--ledger", ledger_path,
+                     "notify-send", *extra], out=out, err=err)
+
+            orina_notify.send_discord_webhook = failing
+            try:
+                self.assertEqual(send(
+                    "--confirm-send", "--draft-sha256",
+                    payload["draft_sha256"]), 1)
+                self.assertEqual(len(calls), 1)
+                with open(cards_path, encoding="utf-8") as f:
+                    cards = json.load(f)
+                self.assertEqual([c["status"] for c in cards],
+                                 ["consumed"])
+                self.assertNotEqual(cards[0].get("effect_state"),
+                                    "effect_uncertain")
+                rows = ledger.read_all(ledger_path)
+                sends = [r for r in rows
+                         if r["action"] == "external_send"]
+                self.assertEqual([r["result"] for r in sends],
+                                 ["intent", "failed"])
+                self.assertTrue(all(
+                    r["detail"]["approval_id"] == cards[0]["id"]
+                    for r in sends))
+                with open(ledger_path, encoding="utf-8") as f:
+                    self.assertNotIn("secret-handler-boom", f.read())
+
+                def reconcile_row():
+                    store = approval_cards.ApprovalCards(cards_path)
+                    return {r["card_id"]: r for r in
+                            store.reconcile_consumed(
+                                ledger_path)}[cards[0]["id"]]
+
+                row = reconcile_row()
+                self.assertEqual(row["state"], "failed")
+                self.assertEqual(row["results"],
+                                 ["intent", "failed"])
+                self.assertFalse(row["needs_attention"])
+                self.assertFalse(row["safe_to_retry"])
+                # 新カード承認なし (確認なし・digest不一致) では
+                # 再送できず handler・カードは増えない
+                self.assertEqual(send(
+                    "--draft-sha256", payload["draft_sha256"]), 0)
+                self.assertEqual(send(
+                    "--confirm-send", "--draft-sha256",
+                    "0" * 64), 2)
+                self.assertEqual(len(calls), 1)
+                with open(cards_path, encoding="utf-8") as f:
+                    self.assertEqual(len(json.load(f)), 1)
+                row = reconcile_row()
+                self.assertEqual(row["state"], "failed")
+                self.assertEqual(row["results"],
+                                 ["intent", "failed"])
+                self.assertFalse(row["needs_attention"])
+                self.assertFalse(row["safe_to_retry"])
+                self.assertTrue(ledger.verify(ledger_path)["ok"])
+            finally:
+                orina_notify.send_discord_webhook = original
+
     def test_cli_notify_send_card_single_use_and_retry_new_card(self):
         # 実作用配線: digest 不一致ではカードを作らず送らない。
         # 失敗で消費済みになったカードは再送で再利用されず、
@@ -5032,6 +5199,613 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
             self.assertEqual(
                 {r["detail"]["approval_id"] for r in sends},
                 {c["id"] for c in cards})
+
+    def test_cli_notify_send_retry_binding_after_failure(self):
+        # 実作用配線42: 失敗で消費済みのカードは再送に使えず、
+        # 再送は --confirm-send と現在の draft_sha256 による
+        # 新カード発行が要る。本文が変われば旧 draft_sha256 では
+        # 送れず、台帳 detail の draft_sha256 / approval_digest と
+        # カードの evidence / effect_digest が食い違わない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                "初出の接続元は境界扱いで記録し、遮断はしない",
+                "attempts=1")
+            detail = {"attempts": 1, "successes": 0,
+                      "failures": 1, "invalid_users": 0}
+            ledger.append(
+                ledger_path, tier="light", source=guardian.SOURCE,
+                actor=guardian.ACTOR, action=guardian.ACTION,
+                decision=decision, input_text="canonical",
+                target="0123456789abcdef", result="observed",
+                policy_version=policy.POLICY_VERSION, detail=detail)
+            config_path = os.path.join(tmp, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump({"discord_webhook_url": self.URL}, f)
+            cards_path = os.path.join(tmp, "approval_cards.json")
+            calls = []
+            original = orina_notify.send_discord_webhook
+
+            def flaky(draft, url):
+                calls.append(draft)
+                if len(calls) == 1:
+                    raise orina_notify.NotifyDeliveryError(
+                        "Discord webhook 送信失敗 (HTTP 503)",
+                        kind="server_error", status=503, attempts=1)
+                return {"sent": True, "status": 200, "attempts": 1,
+                        "chars": len(draft)}
+
+            def send(*extra):
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(
+                    ["--config", config_path, "--ledger", ledger_path,
+                     "notify-send", *extra], out=out, err=err)
+                return code
+
+            def load_cards():
+                with open(cards_path, encoding="utf-8") as f:
+                    return json.load(f)
+
+            orina_notify.send_discord_webhook = flaky
+            try:
+                payload = orina_notify.draft_from_ledger(ledger_path)
+                self.assertEqual(send(
+                    "--confirm-send", "--draft-sha256",
+                    payload["draft_sha256"]), 1)
+                cards = load_cards()
+                self.assertEqual([c["status"] for c in cards],
+                                 ["consumed"])
+                self.assertEqual(cards[0]["evidence"],
+                                 [payload["draft_sha256"]])
+                op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.webhook_fingerprint(self.URL),
+                    target="discord-webhook",
+                    payload_text=payload["draft"])
+                self.assertEqual(cards[0]["effect_digest"],
+                                 op.effect_digest())
+                rows = ledger.read_all(ledger_path)
+                failed = [r for r in rows
+                          if r["result"] == "failed"][0]
+                self.assertEqual(
+                    failed["detail"]["draft_sha256"],
+                    payload["draft_sha256"])
+                self.assertEqual(
+                    failed["detail"]["approval_digest"],
+                    cards[0]["effect_digest"])
+                self.assertEqual(failed["detail"]["approval_id"],
+                                 cards[0]["id"])
+                # 新カード発行なし (確認なし) では再送できない
+                self.assertEqual(send(
+                    "--draft-sha256", payload["draft_sha256"]), 0)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(load_cards()), 1)
+                # 消費済みカードを直接渡しても handler は動かない
+                direct_calls = []
+                with self.assertRaises(gate.GateBlocked):
+                    gate.execute_with_approved(
+                        op,
+                        gate.EffectExecutor(
+                            name="orina-notify",
+                            action="external_send",
+                            handler=lambda o: direct_calls.append(o)),
+                        approval_cards=approval_cards.ApprovalCards(
+                            cards_path),
+                        card_id=cards[0]["id"],
+                        consumer="orina-notify", tier="light",
+                        source="orina:notify", actor="orina",
+                        ledger_path=os.path.join(tmp, "direct.jsonl"))
+                self.assertEqual(direct_calls, [])
+                # 本文が変わったら旧 draft_sha256 では送れない
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=decision, input_text="canonical",
+                    target="fedcba9876543210", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail=detail)
+                payload2 = orina_notify.draft_from_ledger(ledger_path)
+                self.assertNotEqual(payload2["draft_sha256"],
+                                    payload["draft_sha256"])
+                self.assertEqual(send(
+                    "--confirm-send", "--draft-sha256",
+                    payload["draft_sha256"]), 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(load_cards()), 1)
+                # 現在の本文で再承認したときだけ新カードで送れる
+                self.assertEqual(send(
+                    "--confirm-send", "--draft-sha256",
+                    payload2["draft_sha256"]), 0)
+            finally:
+                orina_notify.send_discord_webhook = original
+            self.assertEqual(calls[1], payload2["draft"])
+            cards = load_cards()
+            self.assertEqual([c["status"] for c in cards],
+                             ["consumed", "consumed"])
+            self.assertNotEqual(cards[0]["id"], cards[1]["id"])
+            self.assertEqual(cards[1]["evidence"],
+                             [payload2["draft_sha256"]])
+            op2 = gate.Operation(
+                action="external_send",
+                scope=orina_notify.webhook_fingerprint(self.URL),
+                target="discord-webhook",
+                payload_text=payload2["draft"])
+            self.assertEqual(cards[1]["effect_digest"],
+                             op2.effect_digest())
+            rows = ledger.read_all(ledger_path)
+            done = [r for r in rows if r["result"] == "done"][0]
+            self.assertEqual(done["detail"]["draft_sha256"],
+                             payload2["draft_sha256"])
+            self.assertEqual(done["detail"]["approval_digest"],
+                             cards[1]["effect_digest"])
+            self.assertEqual(done["detail"]["approval_id"],
+                             cards[1]["id"])
+
+    def test_cli_notify_send_after_rejected_or_expired_card(self):
+        # 実作用配線76: 同じ下書き・送信先の却下/期限切れカードが
+        # ある状態で notify-send を再実行しても旧カードでは送れず、
+        # 新規カードが1件だけ作られて確認つき再送が1回だけ通る
+        for mode in ("rejected", "expired"):
+            with self.subTest(mode=mode), \
+                    tempfile.TemporaryDirectory() as tmp:
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=decision, input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                config_path = os.path.join(tmp, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": self.URL}, f)
+                payload = orina_notify.draft_from_ledger(ledger_path)
+                cards_path = os.path.join(
+                    tmp, "approval_cards.json")
+                op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.webhook_fingerprint(self.URL),
+                    target="discord-webhook",
+                    payload_text=payload["draft"])
+                store = approval_cards.ApprovalCards(cards_path)
+                old = store.request(
+                    op, summary="Discordへ通知を送る",
+                    reason="discord webhook notification approved "
+                           "by draft digest",
+                    requested_by="orina",
+                    evidence=[payload["draft_sha256"]],
+                    ttl_seconds=3600)
+                if mode == "rejected":
+                    store.reject(old.id, approver="owner",
+                                 reason="送らない")
+                else:
+                    with open(cards_path, encoding="utf-8") as f:
+                        rows = json.load(f)
+                    rows[0]["expires_at"] = \
+                        "2020-01-01T00:00:00+09:00"
+                    with open(cards_path, "w",
+                              encoding="utf-8") as f:
+                        json.dump(rows, f)
+                # 旧カードを直接渡しても handler は動かない
+                direct_calls = []
+                with self.assertRaises(gate.GateBlocked):
+                    gate.execute_with_approved(
+                        op,
+                        gate.EffectExecutor(
+                            name="orina-notify",
+                            action="external_send",
+                            handler=lambda o:
+                                direct_calls.append(o)),
+                        approval_cards=approval_cards.ApprovalCards(
+                            cards_path),
+                        card_id=old.id, consumer="orina-notify",
+                        tier="light", source="orina:notify",
+                        actor="orina",
+                        ledger_path=os.path.join(
+                            tmp, "direct.jsonl"))
+                self.assertEqual(direct_calls, [])
+                calls = []
+                original = orina_notify.send_discord_webhook
+
+                def sender(draft, url):
+                    calls.append(draft)
+                    return {"sent": True, "status": 200,
+                            "attempts": 1, "chars": len(draft)}
+
+                def send(*extra):
+                    out, err = io.StringIO(), io.StringIO()
+                    return orina_cli.main(
+                        ["--config", config_path,
+                         "--ledger", ledger_path,
+                         "notify-send", *extra], out=out, err=err)
+
+                orina_notify.send_discord_webhook = sender
+                try:
+                    # 確認なしでは新カードも送信も作らない
+                    self.assertEqual(send(
+                        "--draft-sha256",
+                        payload["draft_sha256"]), 0)
+                    self.assertEqual(calls, [])
+                    with open(cards_path, encoding="utf-8") as f:
+                        self.assertEqual(len(json.load(f)), 1)
+                    # 確認つき再送は新規カード1件で1回だけ通る
+                    self.assertEqual(send(
+                        "--confirm-send", "--draft-sha256",
+                        payload["draft_sha256"]), 0)
+                    self.assertEqual(calls, [payload["draft"]])
+                    # 同じ確認の繰り返しでは増えない
+                    # (再通知間隔でも止まる)
+                    self.assertEqual(send(
+                        "--confirm-send", "--draft-sha256",
+                        payload["draft_sha256"]), 2)
+                    self.assertEqual(len(calls), 1)
+                finally:
+                    orina_notify.send_discord_webhook = original
+                with open(cards_path, encoding="utf-8") as f:
+                    cards = json.load(f)
+                self.assertEqual(len(cards), 2)
+                self.assertEqual(cards[0]["id"], old.id)
+                self.assertEqual(cards[0]["status"], mode)
+                self.assertNotEqual(cards[1]["id"], old.id)
+                self.assertEqual(cards[1]["status"], "consumed")
+                self.assertEqual(cards[1]["effect_digest"],
+                                 cards[0]["effect_digest"])
+                self.assertEqual(cards[1]["evidence"],
+                                 [payload["draft_sha256"]])
+                rows = ledger.read_all(ledger_path)
+                sends = [r for r in rows
+                         if r["action"] == "external_send"]
+                self.assertEqual([r["result"] for r in sends],
+                                 ["intent", "done"])
+                self.assertEqual(
+                    {r["detail"]["approval_id"] for r in sends},
+                    {cards[1]["id"]})
+
+    def test_cli_notify_send_after_consumed_card(self):
+        # 実作用配線80: 同じ下書き・送信先の消費済みカードが
+        # ある状態で notify-send を再実行しても旧カードでは
+        # 送れず、新規カードが1件だけ作られて確認つき再送
+        # (間隔内は --force-renotify 明示) が1回だけ通る
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                "初出の接続元は境界扱いで記録し、遮断はしない",
+                "attempts=1")
+            ledger.append(
+                ledger_path, tier="light", source=guardian.SOURCE,
+                actor=guardian.ACTOR, action=guardian.ACTION,
+                decision=decision, input_text="canonical",
+                target="0123456789abcdef", result="observed",
+                policy_version=policy.POLICY_VERSION,
+                detail={"attempts": 1, "successes": 0,
+                        "failures": 1, "invalid_users": 0})
+            config_path = os.path.join(tmp, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump({"discord_webhook_url": self.URL}, f)
+            cards_path = os.path.join(tmp, "approval_cards.json")
+            calls = []
+            original = orina_notify.send_discord_webhook
+
+            def sender(draft, url):
+                calls.append(draft)
+                return {"sent": True, "status": 200,
+                        "attempts": 1, "chars": len(draft)}
+
+            def send(*extra):
+                payload = orina_notify.draft_from_ledger(
+                    ledger_path)
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(
+                    ["--config", config_path,
+                     "--ledger", ledger_path, "notify-send",
+                     "--draft-sha256", payload["draft_sha256"],
+                     *extra], out=out, err=err)
+                return code, payload
+
+            def load_cards():
+                with open(cards_path, encoding="utf-8") as f:
+                    return json.load(f)
+
+            orina_notify.send_discord_webhook = sender
+            try:
+                code, payload = send("--confirm-send")
+                self.assertEqual((code, len(calls)), (0, 1))
+                cards = load_cards()
+                self.assertEqual([c["status"] for c in cards],
+                                 ["consumed"])
+                old_id = cards[0]["id"]
+                # 旧consumedカードを直接渡しても handler 0
+                op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.webhook_fingerprint(
+                        self.URL),
+                    target="discord-webhook",
+                    payload_text=payload["draft"])
+                direct_calls = []
+                with self.assertRaises(gate.GateBlocked):
+                    gate.execute_with_approved(
+                        op,
+                        gate.EffectExecutor(
+                            name="orina-notify",
+                            action="external_send",
+                            handler=lambda o:
+                                direct_calls.append(o)),
+                        approval_cards=approval_cards
+                        .ApprovalCards(cards_path),
+                        card_id=old_id, consumer="orina-notify",
+                        tier="light", source="orina:notify",
+                        actor="orina",
+                        ledger_path=os.path.join(
+                            tmp, "direct.jsonl"))
+                self.assertEqual(direct_calls, [])
+                # 確認なし・間隔内の確認つきでは新カードも
+                # 送信も増えない
+                self.assertEqual(send()[0], 0)
+                self.assertEqual(send("--confirm-send")[0], 2)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(load_cards()), 1)
+                # 明示の force つき確認で新規カード1件・1回だけ
+                code, payload2 = send("--confirm-send",
+                                      "--force-renotify")
+                self.assertEqual((code, len(calls)), (0, 2))
+                # 同じ確認の繰り返し (force なし) では増えない
+                self.assertEqual(send("--confirm-send")[0], 2)
+                self.assertEqual(len(calls), 2)
+            finally:
+                orina_notify.send_discord_webhook = original
+            cards = load_cards()
+            self.assertEqual(len(cards), 2)
+            self.assertEqual(cards[0]["id"], old_id)
+            self.assertEqual(
+                [c["status"] for c in cards],
+                ["consumed", "consumed"])
+            self.assertNotEqual(cards[1]["id"], old_id)
+            # 再送時の本文 (再通知回数入り) へ束縛され直す
+            self.assertNotEqual(payload2["draft_sha256"],
+                                payload["draft_sha256"])
+            op2 = gate.Operation(
+                action="external_send",
+                scope=orina_notify.webhook_fingerprint(self.URL),
+                target="discord-webhook",
+                payload_text=payload2["draft"])
+            self.assertEqual(cards[1]["effect_digest"],
+                             op2.effect_digest())
+            self.assertEqual(cards[1]["evidence"],
+                             [payload2["draft_sha256"]])
+            rows = ledger.read_all(ledger_path)
+            sends = [r for r in rows
+                     if r["action"] == "external_send"]
+            self.assertEqual([r["result"] for r in sends],
+                             ["intent", "done"] * 2)
+            self.assertEqual(
+                [r["detail"]["approval_id"] for r in sends],
+                [old_id, old_id, cards[1]["id"],
+                 cards[1]["id"]])
+
+    def test_cli_notify_send_renotify_gate_before_card(self):
+        # 実作用配線45: renotify 間隔内・上限到達では、承認
+        # カードの発行・既存承認済みカードの消費より前に止まり、
+        # 新カード0・送信0・台帳への intent 追加0になる。
+        # --force-renotify は間隔だけを越え、上限は越えない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                "初出の接続元は境界扱いで記録し、遮断はしない",
+                "attempts=1")
+            ledger.append(
+                ledger_path, tier="light", source=guardian.SOURCE,
+                actor=guardian.ACTOR, action=guardian.ACTION,
+                decision=decision, input_text="canonical",
+                target="0123456789abcdef", result="observed",
+                policy_version=policy.POLICY_VERSION,
+                detail={"attempts": 1, "successes": 0,
+                        "failures": 1, "invalid_users": 0})
+            config_path = os.path.join(tmp, "config.json")
+            with open(config_path, "w", encoding="utf-8") as f:
+                json.dump({"discord_webhook_url": self.URL}, f)
+            cards_path = os.path.join(tmp, "approval_cards.json")
+            calls = []
+            original = orina_notify.send_discord_webhook
+            orina_notify.send_discord_webhook = (
+                lambda draft, url: calls.append(draft) or
+                {"sent": True, "status": 200, "attempts": 1,
+                 "chars": len(draft)})
+
+            def send(*extra):
+                payload = orina_notify.draft_from_ledger(ledger_path)
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(
+                    ["--config", config_path, "--ledger", ledger_path,
+                     "notify-send", "--confirm-send",
+                     "--draft-sha256", payload["draft_sha256"],
+                     *extra], out=out, err=err)
+                return code, payload, err.getvalue()
+
+            def snapshot():
+                with open(cards_path, encoding="utf-8") as f:
+                    cards = json.load(f)
+                rows = ledger.read_all(ledger_path)
+                sends = [r for r in rows
+                         if r["action"] == "external_send"]
+                return ([(c["id"], c["status"]) for c in cards],
+                        len(calls), len(sends))
+
+            try:
+                code, _, _ = send()
+                self.assertEqual((code, len(calls)), (0, 1))
+                # 次回本文へ承認済みカードを先に置いても、間隔内
+                # の試行はそれを消費せず新カードも作らない
+                payload = orina_notify.draft_from_ledger(ledger_path)
+                self.assertFalse(payload["renotify"]["eligible"])
+                self.assertFalse(payload["renotify"]["exhausted"])
+                op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.webhook_fingerprint(self.URL),
+                    target="discord-webhook",
+                    payload_text=payload["draft"])
+                store = approval_cards.ApprovalCards(cards_path)
+                pre = store.request(
+                    op, summary="先行承認", reason="配線45合成",
+                    requested_by="orina",
+                    evidence=[payload["draft_sha256"]],
+                    ttl_seconds=3600)
+                store.approve(pre.id, approver="local:synthetic",
+                              reason="合成")
+                before = snapshot()
+                code, _, err = send()
+                self.assertEqual(code, 2)
+                self.assertIn("間隔内", err)
+                self.assertEqual(snapshot(), before)
+                self.assertEqual(
+                    approval_cards.ApprovalCards(cards_path)
+                    .get(pre.id).status, "approved")
+                # force は間隔を越えて1回だけ送る (上限3回まで)
+                for expected_calls in (2, 3):
+                    code, _, _ = send("--force-renotify")
+                    self.assertEqual(
+                        (code, len(calls)), (0, expected_calls))
+                payload = orina_notify.draft_from_ledger(ledger_path)
+                self.assertTrue(payload["renotify"]["exhausted"])
+                self.assertEqual(payload["renotify"]["sent_count"], 3)
+                # 上限到達後は force でもカード発行・消費・送信の
+                # 前に止まる
+                before = snapshot()
+                code, _, err = send("--force-renotify")
+                self.assertEqual(code, 2)
+                self.assertIn("上限", err)
+                self.assertEqual(snapshot(), before)
+            finally:
+                orina_notify.send_discord_webhook = original
+
+    def test_cli_notify_send_verdict_turns_allow_or_deny(self):
+        # 実作用配線66: 承認後に判定が allow/deny へ変わっても
+        # 送信回数・カード消費が判定と食い違わない。allow 化は
+        # カード未消費で1回送信し旧 draft_sha256 では再送できず、
+        # deny 化は2回とも送信0・カード未消費で、boundary へ
+        # 戻れば新カードを作らず同じ承認で1回だけ送信する
+        for verdict in (policy.ALLOW, policy.DENY):
+            with self.subTest(verdict=verdict), \
+                    tempfile.TemporaryDirectory() as tmp:
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=decision, input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                config_path = os.path.join(tmp, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": self.URL}, f)
+                cards_path = os.path.join(tmp, "approval_cards.json")
+                calls = []
+                original_send = orina_notify.send_discord_webhook
+                original_evaluate = policy.evaluate
+                orina_notify.send_discord_webhook = (
+                    lambda draft, url: calls.append(draft) or
+                    {"sent": True, "status": 200, "attempts": 1,
+                     "chars": len(draft)})
+
+                def send(flip=None, skip=0, sha=None):
+                    # flip: カード発行 (skip 回目の判定) の後で
+                    # external_send の判定を flip へ変える合成
+                    seen = [0]
+
+                    def evaluate(action, tier="light", **kwargs):
+                        if flip and action == "external_send":
+                            seen[0] += 1
+                            if seen[0] > skip:
+                                return policy.Decision(
+                                    flip, "R-EXTERNAL",
+                                    "対外送信は人の承認を必要とする",
+                                    "判定変化を模す")
+                        return original_evaluate(
+                            action, tier, **kwargs)
+
+                    payload = orina_notify.draft_from_ledger(
+                        ledger_path)
+                    policy.evaluate = evaluate
+                    try:
+                        out, err = io.StringIO(), io.StringIO()
+                        return orina_cli.main(
+                            ["--config", config_path,
+                             "--ledger", ledger_path, "notify-send",
+                             "--confirm-send", "--draft-sha256",
+                             sha or payload["draft_sha256"]],
+                            out=out, err=err), payload
+                    finally:
+                        policy.evaluate = original_evaluate
+
+                def load_cards():
+                    with open(cards_path, encoding="utf-8") as f:
+                        return json.load(f)
+
+                try:
+                    code, payload = send(flip=verdict, skip=1)
+                    cards = load_cards()
+                    self.assertEqual(len(cards), 1)
+                    self.assertEqual(cards[0]["status"], "approved")
+                    rows = [r for r in ledger.read_all(ledger_path)
+                            if r["action"] == "external_send"]
+                    if verdict == policy.ALLOW:
+                        self.assertEqual((code, len(calls)), (0, 1))
+                        self.assertEqual(
+                            [(r["result"], r["decision"])
+                             for r in rows],
+                            [("intent", "allow"), ("done", "allow")])
+                        # 送信後は下書きが変わり、未消費カードが
+                        # 残っていても旧承認では再送できない
+                        code, _ = send(sha=payload["draft_sha256"])
+                        self.assertEqual((code, len(calls)), (2, 1))
+                        self.assertEqual(len(load_cards()), 1)
+                    else:
+                        self.assertEqual((code, len(calls)), (1, 0))
+                        self.assertEqual(
+                            [(r["result"], r["decision"])
+                             for r in rows],
+                            [("blocked", "deny")])
+                        # deny のまま再試行しても送信・消費・
+                        # 新カード発行のどれも起きない
+                        code, _ = send(flip=verdict)
+                        self.assertEqual((code, len(calls)), (1, 0))
+                        cards = load_cards()
+                        self.assertEqual(
+                            [c["status"] for c in cards],
+                            ["approved"])
+                        # boundary へ戻れば同じ承認で1回だけ送る
+                        code, _ = send()
+                        self.assertEqual((code, len(calls)), (0, 1))
+                        cards = load_cards()
+                        self.assertEqual(
+                            [c["status"] for c in cards],
+                            ["consumed"])
+                        rows = [r for r in ledger.read_all(
+                            ledger_path)
+                            if r["action"] == "external_send"]
+                        self.assertEqual(
+                            [(r["result"], r["decision"])
+                             for r in rows[-2:]],
+                            [("intent", "boundary"),
+                             ("done", "boundary")])
+                        self.assertEqual(
+                            rows[-1]["detail"]["approval_id"],
+                            cards[0]["id"])
+                finally:
+                    orina_notify.send_discord_webhook = original_send
+                    policy.evaluate = original_evaluate
 
     def test_cli_notify_send_local_mock_end_to_end(self):
         # ローカルモック送信先で実HTTPを通す: notify-send の
@@ -5566,7 +6340,9 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
             "legacy_sends_without_fingerprint": 2}}
         note = orina_cli._notify_success_renotify_note(
             "ja", payload, sent_at=sent_at)
-        self.assertIn("2026-12-12T15:00:00+09:00 以降", note)
+        # 次回は間隔24時間＋時計ずれ許容5分 (遅れた時計の補正で
+        # 実時間より早く開かない)
+        self.assertIn("2026-12-12T15:05:00+09:00 以降", note)
         self.assertIn("1/3回送信、残り2回", note)
         self.assertIn("次回も承認が要る", note)
         self.assertIn("旧送信2件", note)
@@ -5623,9 +6399,10 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                     next_at = datetime.fromisoformat(match.group(1))
                     self.assertGreaterEqual(
                         next_at, before + timedelta(hours=24))
+                    # 間隔＋時計ずれ許容5分が上限の目安
                     self.assertLess(
                         next_at,
-                        before + timedelta(hours=24, minutes=5))
+                        before + timedelta(hours=24, minutes=6))
                     self.assertNotIn("synthetic", out)
                     code, out, _ = run("en")
                     self.assertEqual(code, 0)
@@ -5822,6 +6599,610 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
         self.assertNotIn(
             "もう一方へは送らない",
             orina_notify.render_delivery_diagnosis(payload))
+
+    def test_notify_check_both_vs_one_missing_cli(self):
+        # 両経路そろえば不足なし。片方だけ欠けても ready な
+        # 1経路で送れるため、不足は blockers と経路表示で
+        # 区別しつつ、もう一方の設定を次の一手にはしない
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        both = {"discord_webhook_url": self.URL,
+                "line_channel_access_token": self.LINE_TOKEN,
+                "line_to": self.LINE_TO}
+        cases = [
+            ("both", both, ["discord", "line"], True, []),
+            ("discord_only", {"discord_webhook_url": self.URL},
+             ["discord"], False,
+             ["line_channel_access_token_missing",
+              "line_to_missing"]),
+            ("line_only",
+             {"line_channel_access_token": self.LINE_TOKEN,
+              "line_to": self.LINE_TO},
+             ["line"], False, ["discord_webhook_url_missing"]),
+        ]
+        try:
+            for name, config, ready, both_ready, blockers in cases:
+                with tempfile.TemporaryDirectory() as tmp:
+                    config_path = os.path.join(tmp, "config.json")
+                    ledger_path = os.path.join(tmp, "ledger.jsonl")
+                    with open(config_path, "w",
+                              encoding="utf-8") as f:
+                        json.dump(config, f)
+                    os.chmod(config_path, 0o600)
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        ["--config", config_path,
+                         "--ledger", ledger_path,
+                         "notify-check", "--json"],
+                        out=out, err=err)
+                    self.assertEqual(code, 0, name)
+                    body = json.loads(out.getvalue())
+                    self.assertTrue(body["ready"], name)
+                    self.assertEqual(body["ready_channels"], ready,
+                                     name)
+                    self.assertEqual(body["both_channels_ready"],
+                                     both_ready, name)
+                    self.assertEqual(body["blockers"], blockers,
+                                     name)
+                    self.assertFalse(body["sent"], name)
+                    self.assertFalse(
+                        any(action.startswith("set_or_fix:")
+                            for action in body["next_actions"]),
+                        name)
+                    self.assertNotIn("synthetic-token",
+                                     out.getvalue(), name)
+                    self.assertNotIn(self.LINE_TOKEN,
+                                     out.getvalue(), name)
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        ["--config", config_path,
+                         "--ledger", ledger_path, "notify-check"],
+                        out=out, err=err)
+                    self.assertEqual(code, 0, name)
+                    self.assertNotIn("を設定するか形を直す",
+                                     out.getvalue(), name)
+                    if both_ready:
+                        self.assertIn("Discord: 送れる形",
+                                      out.getvalue())
+                        self.assertIn("LINE: 送れる形",
+                                      out.getvalue())
+                    else:
+                        self.assertIn("まだ送れない",
+                                      out.getvalue(), name)
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_notify_check_broken_ledger_not_sendable(self):
+        # 合成のみ。台帳 verify が失敗する導入先では、両経路の
+        # 設定がそろっていても notify-check は設定のそろいだけを
+        # 出し、送信可能・初回送信手順・下書き確認へ進ませない。
+        # 次は verify だけで、未反応件数は不明のまま
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"discord_webhook_url": self.URL,
+                         "line_channel_access_token": self.LINE_TOKEN,
+                         "line_to": self.LINE_TO}, f)
+                os.chmod(config_path, 0o600)
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=decision, input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(
+                    argv + ["notify-check", "--json"],
+                    out=out, err=err)
+                self.assertEqual(code, 0, err.getvalue())
+                body = json.loads(out.getvalue())
+                self.assertTrue(body["ready"])
+                self.assertEqual(body["pending"]["count"], 1)
+                self.assertIsNotNone(body["first_send_procedure"])
+
+                # 末尾1行だけ書き換えてチェーンを切る
+                with open(ledger_path, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(ledger_path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(ledger_path)["ok"])
+
+                for lang_args in ([], ["--lang", "en"]):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        argv + ["notify-check", "--json"]
+                        + lang_args, out=out, err=err)
+                    self.assertEqual(code, 1, lang_args)
+                    body = json.loads(out.getvalue())
+                    # 設定のそろいは経路ごとに残すが、全体は
+                    # 送信可能にしない
+                    self.assertTrue(
+                        body["channels"]["discord"]["ready"])
+                    self.assertTrue(body["channels"]["line"]["ready"])
+                    self.assertFalse(body["ready"])
+                    self.assertFalse(body["sent"])
+                    self.assertFalse(body["pending"]["known"])
+                    self.assertIsNone(body["pending"]["count"])
+                    self.assertIsNone(body["first_send_procedure"])
+                    self.assertIsNone(
+                        body["first_channel_setup_presentation"])
+                    self.assertIsNone(body["waiting_for_boundary"])
+                    self.assertIsNone(body["pending_review"])
+                    self.assertEqual(body["next_actions"],
+                                     ["inspect_ledger"])
+                    self.assertIn("ledger_broken", body["blockers"])
+                    self.assertFalse(body["ledger"]["ok"])
+                    self.assertIn("verify",
+                                  body["ledger"]["verify_command"])
+                    self.assertNotIn("notify-send", out.getvalue())
+                    self.assertNotIn("notify-draft", out.getvalue())
+                    self.assertNotIn(self.LINE_TOKEN, out.getvalue())
+
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        argv + ["notify-check"] + lang_args,
+                        out=out, err=err)
+                    self.assertEqual(code, 1, lang_args)
+                    text = out.getvalue()
+                    self.assertIn("verify", text)
+                    self.assertNotIn("notify-send", text)
+                    self.assertNotIn("notify-draft", text)
+                    if lang_args:
+                        self.assertNotIn("ready to send", text)
+                    else:
+                        self.assertNotIn("送れる形", text)
+                        self.assertIn("設定はそろっている", text)
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_notify_check_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常で両経路の設定がそろっていても
+        # notify-check は送信可能と出さず verify を先に出す
+        # (相対指定・明示設定の形でも同じ)
+        env_keys = ("ORINA_HOME", "ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION, decision=decision,
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config = {"discord_webhook_url": self.URL,
+                          "line_channel_access_token":
+                              self.LINE_TOKEN,
+                          "line_to": self.LINE_TO,
+                          "ledger": custom}
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(config, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら送信可能・未反応1件へ進む
+                code, out, err = run(["notify-check", "--json"])
+                self.assertEqual(code, 0, err)
+                body = json.loads(out)
+                self.assertTrue(body["ready"])
+                self.assertEqual(body["pending"]["count"], 1)
+                self.assertIsNotNone(body["first_send_procedure"])
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for argv in (["notify-check", "--json"],
+                             ["notify-check", "--json",
+                              "--lang", "en"],
+                             ["--config", config_path,
+                              "notify-check", "--json"]):
+                    code, out, _err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    body = json.loads(out)
+                    self.assertTrue(
+                        body["channels"]["discord"]["ready"])
+                    self.assertTrue(body["channels"]["line"]["ready"])
+                    self.assertFalse(body["ready"])
+                    self.assertFalse(body["sent"])
+                    self.assertFalse(body["pending"]["known"])
+                    self.assertIsNone(body["pending"]["count"])
+                    self.assertIsNone(body["first_send_procedure"])
+                    self.assertIsNone(
+                        body["first_channel_setup_presentation"])
+                    self.assertIsNone(body["waiting_for_boundary"])
+                    self.assertIsNone(body["pending_review"])
+                    self.assertEqual(body["next_actions"],
+                                     ["inspect_ledger"])
+                    self.assertIn("ledger_broken", body["blockers"])
+                    self.assertFalse(body["ledger"]["ok"])
+                    self.assertTrue(
+                        body["ledger"]["verify_command"].endswith(
+                            " verify"),
+                        body["ledger"]["verify_command"])
+                    self.assertNotIn("notify-send", out)
+                    self.assertNotIn("notify-draft", out)
+                    self.assertNotIn(self.LINE_TOKEN, out)
+                for argv in (["notify-check"],
+                             ["notify-check", "--lang", "en"]):
+                    code, out, _err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertIn("verify", out)
+                    self.assertNotIn("notify-send", out)
+                    self.assertNotIn("notify-draft", out)
+                    if "--lang" in argv:
+                        self.assertNotIn("ready to send", out)
+                    else:
+                        self.assertNotIn("送れる形", out)
+                        self.assertIn("設定はそろっている", out)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump(dict(config, ledger="led.jsonl"), f)
+                os.chmod(rel_config, 0o600)
+                code, out, _err = run(
+                    ["--config", rel_config,
+                     "notify-check", "--json"])
+                self.assertEqual(code, 1)
+                body = json.loads(out)
+                self.assertFalse(body["ready"])
+                self.assertFalse(body["ledger"]["ok"])
+                self.assertEqual(body["next_actions"],
+                                 ["inspect_ledger"])
+                self.assertIn(f"--config {rel_config}",
+                              body["ledger"]["verify_command"])
+                self.assertTrue(
+                    body["ledger"]["verify_command"].endswith(
+                        " verify"))
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_notify_draft_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常で両経路の設定がそろっていても
+        # notify-draft は下書き・初回送信承認提示を作らず
+        # verify を先に出す (相対指定・明示設定の形でも同じ)
+        env_keys = ("ORINA_HOME", "ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION, decision=decision,
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config = {"discord_webhook_url": self.URL,
+                          "line_channel_access_token":
+                              self.LINE_TOKEN,
+                          "line_to": self.LINE_TO,
+                          "ledger": custom}
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(config, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら下書き・承認提示へ進む
+                code, out, err = run(["notify-draft", "--json"])
+                self.assertEqual(code, 0, err)
+                body = json.loads(out)
+                self.assertEqual(body["pending"], 1)
+                self.assertTrue(body["draft"])
+                self.assertTrue(body["draft_sha256"])
+                self.assertEqual(
+                    list(body["delivery"]
+                         ["approved_send_commands"]),
+                    ["discord", "line"])
+                reviewed_sha = body["draft_sha256"]
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+
+                for argv, verify_tail in (
+                        (["notify-draft", "--json"], "orina verify"),
+                        (["notify-draft"], "orina verify"),
+                        (["notify-draft", "--lang", "en"],
+                         "orina verify"),
+                        (["--config", config_path, "notify-draft",
+                          "--json"],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "notify-draft",
+                          "--json"],
+                         f"orina --ledger {custom} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("notify-send", "draft_sha256",
+                                 reviewed_sha, "初回送信",
+                                 self.LINE_TOKEN):
+                        self.assertNotIn(word, err, argv)
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump(dict(config, ledger="led.jsonl"), f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config,
+                     "notify-draft", "--json"])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_notify_send_config_ledger_broken_verify_first(self):
+        # 合成のみ。設定内の ledger 指定先が壊れている導入先では、
+        # 既定台帳が正常で両経路の設定がそろっていても
+        # notify-send は既定台帳の未反応で送信・送信承認提示へ
+        # 進まず verify を先に出す (合成 sender のみ・実送信なし)
+        env_keys = ("ORINA_HOME", "ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        orig_discord = orina_notify.send_discord_webhook
+        orig_line = orina_notify.send_line_push
+        sent = []
+        orina_notify.send_discord_webhook = (
+            lambda draft, url: sent.append("discord") or
+            {"status": 204, "attempts": 1, "chars": len(draft)})
+        orina_notify.send_line_push = (
+            lambda draft, token, to: sent.append("line") or
+            {"status": 200, "attempts": 1, "chars": len(draft)})
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                home = os.path.join(tmp, "home")
+                os.makedirs(home)
+                os.environ["ORINA_HOME"] = home
+                default_ledger = os.path.join(home, "ledger.jsonl")
+                decision = policy.Decision(
+                    policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                    "初出の接続元は境界扱いで記録し、遮断はしない",
+                    "attempts=1")
+                ledger.append(
+                    default_ledger, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION, decision=decision,
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                custom = os.path.join(tmp, "custom", "ledger.jsonl")
+                os.makedirs(os.path.dirname(custom))
+                with open(default_ledger, "rb") as f:
+                    ledger_bytes = f.read()
+                with open(custom, "wb") as f:
+                    f.write(ledger_bytes)
+                config = {"discord_webhook_url": self.URL,
+                          "line_channel_access_token":
+                              self.LINE_TOKEN,
+                          "line_to": self.LINE_TO,
+                          "ledger": custom}
+                config_path = os.path.join(home, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(config, f)
+                os.chmod(config_path, 0o600)
+
+                def run(argv):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(argv, out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                # 指定先が正常なら承認提示へ進み、承認つきでは
+                # 合成 sender で1経路だけ送れる
+                code, out, err = run(["notify-draft", "--json"])
+                self.assertEqual(code, 0, err)
+                reviewed_sha = json.loads(out)["draft_sha256"]
+                code, out, err = run(["notify-send"])
+                self.assertEqual(code, 0, err)
+                self.assertIn("--confirm-send", out)
+                self.assertEqual(sent, [])
+                code, out, err = run(
+                    ["notify-send", "--channel", "discord",
+                     "--confirm-send",
+                     "--draft-sha256", reviewed_sha])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(sent, ["discord"])
+                cards = os.path.join(
+                    os.path.dirname(custom), "approval_cards.json")
+                self.assertTrue(os.path.exists(cards))
+
+                with open(custom, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[-1])
+                row["result"] = "tampered"
+                lines[-1] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(custom, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(custom)["ok"])
+                self.assertTrue(ledger.verify(default_ledger)["ok"])
+                before = {}
+                for path in (config_path, custom, default_ledger,
+                             cards):
+                    with open(path, "rb") as f:
+                        before[path] = f.read()
+                sent.clear()
+
+                for argv, verify_tail in (
+                        (["notify-send"], "orina verify"),
+                        (["notify-send", "--channel", "discord",
+                          "--confirm-send",
+                          "--draft-sha256", reviewed_sha],
+                         "orina verify"),
+                        (["notify-send", "--channel", "line",
+                          "--confirm-send",
+                          "--draft-sha256", reviewed_sha],
+                         "orina verify"),
+                        (["notify-send", "--lang", "en"],
+                         "orina verify"),
+                        (["--config", config_path, "notify-send",
+                          "--confirm-send",
+                          "--draft-sha256", reviewed_sha],
+                         f"orina --config {config_path} verify"),
+                        (["--ledger", custom, "notify-send",
+                          "--confirm-send",
+                          "--draft-sha256", reviewed_sha],
+                         f"orina --ledger {custom} verify")):
+                    code, out, err = run(argv)
+                    self.assertEqual(code, 1, argv)
+                    self.assertEqual(out, "", argv)
+                    self.assertTrue(
+                        err.rstrip().endswith(verify_tail), err)
+                    for word in ("--confirm-send", "draft_sha256",
+                                 reviewed_sha, self.LINE_TOKEN):
+                        self.assertNotIn(word, err, argv)
+                self.assertEqual(sent, [])
+                for path, data in before.items():
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), data)
+
+                # 相対指定は設定ファイルの場所基準で同じく止まる
+                sub = os.path.join(tmp, "sub")
+                os.makedirs(sub)
+                with open(os.path.join(sub, "led.jsonl"), "wb") as f:
+                    f.write(before[custom])
+                rel_config = os.path.join(sub, "config.json")
+                with open(rel_config, "w", encoding="utf-8") as f:
+                    json.dump(dict(config, ledger="led.jsonl"), f)
+                os.chmod(rel_config, 0o600)
+                code, out, err = run(
+                    ["--config", rel_config, "notify-send",
+                     "--confirm-send",
+                     "--draft-sha256", reviewed_sha])
+                self.assertEqual((code, out), (1, ""))
+                self.assertTrue(err.rstrip().endswith(
+                    f"orina --config {rel_config} verify"), err)
+                self.assertEqual(sent, [])
+                with open(os.path.join(sub, "led.jsonl"), "rb") as f:
+                    self.assertEqual(f.read(), before[custom])
+        finally:
+            orina_notify.send_discord_webhook = orig_discord
+            orina_notify.send_line_push = orig_line
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_notify_check_ready_shows_first_send_procedure(self):
         # ready のときだけ、下書き確認→承認→1経路送信→反応確認
@@ -6033,6 +7414,7 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 self.assertEqual(
                     body["pending"],
                     {"count": 0, "boundary": 0, "deny": 0,
+                     "unknown": 0,
                      "known": True, "reason": None})
                 waiting = body["waiting_for_boundary"]
                 self.assertFalse(waiting["synthetic_test_send"])
@@ -6057,7 +7439,7 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                     argv + ["notify-check", "--lang", "en"],
                     out=out, err=err)
                 self.assertEqual(code, 0)
-                self.assertIn("No unreacted boundary / deny",
+                self.assertIn("No unreacted boundary / deny / unknown",
                               out.getvalue())
                 self.assertIn("Do not send a synthetic or test",
                               out.getvalue())
@@ -6091,14 +7473,15 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 self.assertIn("run_notify_draft",
                               body["next_actions"])
 
-                # 壊れた台帳では0件とは言わず、待つ形も出さない
+                # 壊れた台帳では0件とは言わず、待つ形も出さない。
+                # 設定がそろっていても送信可能にはせず終了コード1
                 with open(ledger_path, "w", encoding="utf-8") as f:
                     f.write("not json\n")
                 out, err = io.StringIO(), io.StringIO()
                 code = orina_cli.main(
                     argv + ["notify-check", "--json"],
                     out=out, err=err)
-                self.assertEqual(code, 0)
+                self.assertEqual(code, 1)
                 body = json.loads(out.getvalue())
                 self.assertFalse(body["pending"]["known"])
                 self.assertIsNone(body["pending"]["count"])
@@ -6106,7 +7489,7 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 out, err = io.StringIO(), io.StringIO()
                 orina_cli.main(argv + ["notify-check"],
                                out=out, err=err)
-                self.assertNotIn("未反応の boundary / deny は0件",
+                self.assertNotIn("未反応の boundary / deny / unknown は0件",
                                  out.getvalue())
         finally:
             for key, value in saved.items():
@@ -6180,7 +7563,7 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 code = orina_cli.main(
                     argv + ["notify-check"], out=out, err=err)
                 self.assertEqual(code, 0)
-                self.assertIn("未反応の boundary / deny が 1 件",
+                self.assertIn("未反応の boundary / deny / unknown が 1 件",
                               out.getvalue())
                 self.assertIn(review["draft_command"],
                               out.getvalue())
@@ -6192,7 +7575,7 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                     argv + ["notify-check", "--lang", "en"],
                     out=out, err=err)
                 self.assertEqual(code, 0)
-                self.assertIn("1 unreacted boundary / deny",
+                self.assertIn("1 unreacted boundary / deny / unknown",
                               out.getvalue())
                 self.assertIn("notify-draft --lang en",
                               out.getvalue())
@@ -7266,6 +8649,250 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 if value is not None:
                     os.environ[key] = value
 
+    def test_both_ready_discord_send_line_stays_first_send_incomplete(self):
+        # 両経路readyでDiscordへ合成送信してもLINE側へは
+        # 届かず、到着を記録してもLINEは初回未完了で、
+        # 別承認提示はLINEの1経路だけになる。設定・実送信は
+        # 承認後で、合成openerだけで測る
+        keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {k: os.environ.pop(k, None) for k in keys}
+        calls = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"id": "1"}'
+
+        def synthetic_opener(request, timeout):
+            calls.append(request.full_url)
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                config_path = os.path.join(tmp, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"discord_webhook_url": self.URL,
+                         "line_channel_access_token":
+                             self.LINE_TOKEN,
+                         "line_to": self.LINE_TO}, f)
+                os.chmod(config_path, 0o600)
+                ledger.append(
+                    ledger_path, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY,
+                        "R-GUARDIAN-FIRST-SEEN",
+                        "初出の接続元は境界扱いで記録し、"
+                        "遮断はしない", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+
+                def draft():
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-draft", "--json"],
+                        out=out, err=err), 0, err.getvalue())
+                    return json.loads(out.getvalue())
+
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(delivery["ready_channels"],
+                                 ["discord", "line"])
+                self.assertEqual(
+                    list(delivery["approved_send_commands"]),
+                    ["discord", "line"])
+
+                out, err = io.StringIO(), io.StringIO()
+                code = orina_cli.main(
+                    argv + ["notify-send", "--channel", "discord",
+                            "--confirm-send", "--draft-sha256",
+                            payload["draft_sha256"]],
+                    out=out, err=err)
+                self.assertEqual(code, 0, err.getvalue())
+                # 合成openerへはDiscordの1回だけで、LINEの
+                # 送信先URLへは届いていない
+                self.assertEqual(calls, [self.URL + "?wait=true"])
+                self.assertIn("Discordだけへ送信した",
+                              out.getvalue())
+                self.assertNotIn("synthetic", out.getvalue()
+                                 + err.getvalue())
+                self.assertNotIn(self.LINE_TO,
+                                 out.getvalue() + err.getvalue())
+                sends = [r for r in ledger.read_all(ledger_path)
+                         if r["action"] == "external_send"]
+                self.assertEqual(
+                    [(r["result"], r["detail"]["channel"])
+                     for r in sends],
+                    [("intent", "discord_webhook"),
+                     ("done", "discord_webhook")])
+
+                # 到着記録後もLINEは初回未完了で、別承認提示は
+                # LINEの1経路だけ (届いたDiscordは含めない)
+                confirmation = draft()["delivery"][
+                    "approved_send_delivery_confirmation"]
+                outcome = confirmation["arrival_outcome"][
+                    "when_arrived"]
+                self.assertTrue(
+                    outcome["arrived_channel_first_send_complete"])
+                self.assertTrue(outcome[
+                    "only_arrived_channel_first_send_complete"])
+                self.assertFalse(
+                    outcome["other_channel_first_send_complete"])
+                self.assertFalse(outcome[
+                    "other_channel_included_in_first_approval"])
+                self.assertTrue(
+                    outcome["approve_other_channel_afresh"])
+                presentation = outcome[
+                    "other_channel_reapproval_presentation"][
+                        "by_arrived_channel"]["discord"]
+                self.assertEqual(
+                    presentation["presented_channels"], ["line"])
+                self.assertFalse(
+                    presentation["arrived_channel_included"])
+                self.assertTrue(presentation["other_channel_ready"])
+                self.assertTrue(
+                    presentation["requires_fresh_owner_approval"])
+                self.assertFalse(presentation["sent"])
+                self.assertEqual(len(calls), 1)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_both_ready_approval_card_cannot_send_other_channel(self):
+        # 両経路readyでも初回送信の承認提示は経路ごとに分かれ、
+        # 片方 (Discord) の承認カードでは他方 (LINE) へ送れない。
+        # 同じ本文でも送信先指紋・target が違えば束縛が一致せず、
+        # handler は呼ばれない。設定・実送信は承認後で合成のみ
+        keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {k: os.environ.pop(k, None) for k in keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                config_path = os.path.join(tmp, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"discord_webhook_url": self.URL,
+                         "line_channel_access_token":
+                             self.LINE_TOKEN,
+                         "line_to": self.LINE_TO}, f)
+                os.chmod(config_path, 0o600)
+                ledger.append(
+                    ledger_path, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY,
+                        "R-GUARDIAN-FIRST-SEEN",
+                        "初出の接続元は境界扱いで記録し、"
+                        "遮断はしない", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    ["--config", config_path,
+                     "--ledger", ledger_path,
+                     "notify-draft", "--json"],
+                    out=out, err=err), 0, err.getvalue())
+                payload = json.loads(out.getvalue())
+                delivery = payload["delivery"]
+                self.assertEqual(delivery["ready_channels"],
+                                 ["discord", "line"])
+                selection = delivery[
+                    "approved_send_first_send_selection"]
+                self.assertTrue(selection["choose_one_channel_only"])
+                self.assertFalse(
+                    selection["both_channels_in_first_send"])
+                self.assertFalse(selection[
+                    "other_channel_included_in_first_approval"])
+                commands = delivery["approved_send_commands"]
+                self.assertEqual(list(commands), ["discord", "line"])
+                for chan, other in (("discord", "line"),
+                                    ("line", "discord")):
+                    self.assertIn("--channel " + chan,
+                                  commands[chan])
+                    self.assertNotIn("--channel " + other,
+                                     commands[chan])
+                    self.assertIn(payload["draft_sha256"],
+                                  commands[chan])
+
+                # Discord だけを承認したカードで LINE 操作を
+                # 実行しようとしても束縛不一致で止まり、
+                # handler は呼ばれずカードも消費されない
+                cards = approval_cards.ApprovalCards(
+                    os.path.join(tmp, "approval_cards.json"))
+                discord_op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.webhook_fingerprint(self.URL),
+                    target="discord-webhook",
+                    payload_text=payload["draft"])
+                line_op = gate.Operation(
+                    action="external_send",
+                    scope=orina_notify.line_fingerprint(
+                        self.LINE_TOKEN, self.LINE_TO),
+                    target="line-push",
+                    payload_text=payload["draft"])
+                card = cards.request(
+                    discord_op, summary="Discordへ通知を送る",
+                    reason="synthetic", requested_by="orina",
+                    evidence=[payload["draft_sha256"]],
+                    ttl_seconds=3600)
+                card = cards.approve(
+                    card.id, approver="local:synthetic",
+                    reason="synthetic approval for discord only")
+                sent = []
+                effect = gate.EffectExecutor(
+                    name="orina-notify", action="external_send",
+                    handler=lambda op: sent.append(op.target))
+                with self.assertRaises(gate.GateBlocked):
+                    gate.execute_with_approved(
+                        line_op, effect, approval_cards=cards,
+                        card_id=card.id, consumer="orina-notify",
+                        tier="light", source="orina:notify",
+                        actor="orina", ledger_path=ledger_path)
+                self.assertEqual(sent, [])
+                # 承認した Discord 側は1回だけ通り、再利用は止まる
+                gate.execute_with_approved(
+                    discord_op, effect, approval_cards=cards,
+                    card_id=card.id, consumer="orina-notify",
+                    tier="light", source="orina:notify",
+                    actor="orina", ledger_path=ledger_path)
+                self.assertEqual(sent, ["discord-webhook"])
+                with self.assertRaises(gate.GateBlocked):
+                    gate.execute_with_approved(
+                        line_op, effect, approval_cards=cards,
+                        card_id=card.id, consumer="orina-notify",
+                        tier="light", source="orina:notify",
+                        actor="orina", ledger_path=ledger_path)
+                self.assertEqual(sent, ["discord-webhook"])
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
     def test_notify_draft_setup_check_command(self):
         # 未反応があるのに ready な経路が無いときだけ、明示
         # した置き場を引き継ぐ notify-check の1コマンドを出す
@@ -7922,6 +9549,137 @@ class OrinaNotifyDeliveryTest(unittest.TestCase):
                 [r for r in rows if r["action"] == "external_send"],
                 [])
 
+    def test_broken_ledger_blocks_draft_approval_and_send(self):
+        # 合成のみ。未反応 boundary があっても台帳チェーンが
+        # 切れていれば notify-draft・初回送信承認提示は出ず、
+        # 改変前に確認した draft_sha256 でも合成送信は止まる。
+        # 設定・実送信は承認後で、合成 opener だけで測る
+        keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {k: os.environ.pop(k, None) for k in keys}
+        calls = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"id": "1"}'
+
+        def synthetic_opener(request, timeout):
+            calls.append(request.full_url)
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                config_path = os.path.join(tmp, "config.json")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"discord_webhook_url": self.URL,
+                         "line_channel_access_token":
+                             self.LINE_TOKEN,
+                         "line_to": self.LINE_TO}, f)
+                os.chmod(config_path, 0o600)
+                ledger.append(
+                    ledger_path, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        policy.BOUNDARY,
+                        "R-GUARDIAN-FIRST-SEEN",
+                        "初出の接続元は境界扱いで記録し、"
+                        "遮断はしない", "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1, "successes": 0,
+                            "failures": 1, "invalid_users": 0})
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-draft", "--json"],
+                    out=out, err=err), 0, err.getvalue())
+                payload = json.loads(out.getvalue())
+                self.assertEqual(payload["pending"], 1)
+                self.assertEqual(
+                    payload["delivery"]["ready_channels"],
+                    ["discord", "line"])
+                self.assertEqual(
+                    list(payload["delivery"]
+                         ["approved_send_commands"]),
+                    ["discord", "line"])
+                self.assertIsNotNone(payload["delivery"][
+                    "approved_send_first_send_selection"])
+                reviewed_sha = payload["draft_sha256"]
+                self.assertTrue(ledger.verify(ledger_path)["ok"])
+
+                # 1行だけ書き換えてチェーンを切る
+                with open(ledger_path, encoding="utf-8") as f:
+                    lines = f.readlines()
+                row = json.loads(lines[0])
+                row["result"] = "tampered"
+                lines[0] = json.dumps(
+                    row, ensure_ascii=False) + "\n"
+                with open(ledger_path, "w", encoding="utf-8") as f:
+                    f.writelines(lines)
+                self.assertFalse(ledger.verify(ledger_path)["ok"])
+                with self.assertRaises(
+                        orina_notify.NotifyDraftError):
+                    orina_notify.draft_from_ledger(ledger_path)
+
+                for extra in (["notify-draft", "--json"],
+                              ["notify-draft"]):
+                    out, err = io.StringIO(), io.StringIO()
+                    rc = orina_cli.main(
+                        argv + extra, out=out, err=err)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out.getvalue(), "")
+                    shown = out.getvalue() + err.getvalue()
+                    self.assertIn("下書きを作らない", shown)
+                    for word in ("notify-send", "draft_sha256",
+                                 reviewed_sha, "初回送信"):
+                        self.assertNotIn(word, shown)
+
+                # 改変前の承認 (sha) でも両経路とも送れない
+                for channel in ("discord", "line"):
+                    out, err = io.StringIO(), io.StringIO()
+                    rc = orina_cli.main(
+                        argv + ["notify-send", "--channel",
+                                channel, "--confirm-send",
+                                "--draft-sha256", reviewed_sha,
+                                "--force-renotify"],
+                        out=out, err=err)
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn("送信せず", err.getvalue())
+                    self.assertTrue(err.getvalue().rstrip().endswith(
+                        f"orina --config {config_path} "
+                        f"--ledger {ledger_path} verify"),
+                        err.getvalue())
+                self.assertEqual(calls, [])
+                with open(ledger_path, encoding="utf-8") as f:
+                    rows = [json.loads(line) for line in f
+                            if line.strip()]
+                self.assertEqual(
+                    [r for r in rows
+                     if r["action"] == "external_send"], [])
+                self.assertEqual(len(rows), 1)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+
 class OrinaReactRenotifyTest(unittest.TestCase):
     def test_react_code_resolves_unique_and_rejects_ambiguous(self):
         rows = [
@@ -7948,6 +9706,38 @@ class OrinaReactRenotifyTest(unittest.TestCase):
                       payload["draft"])
         self.assertNotIn("abcd1234" + "0" * 24, payload["draft"])
 
+    def test_unknown_only_pending_react_code_records_and_clears(self):
+        # 判定不明だけが未反応でも、下書きのコードで反応でき、
+        # 反応後は未反応から消える (allow は候補に入らない)
+        rows = [
+            _row(guardian.ACTION, "not-a-verdict", "R-X",
+                 "abcd1234" + "0" * 24, {"attempts": 1}),
+            _row(guardian.ACTION, "allow", "R-GUARDIAN-KNOWN",
+                 "eeee1234" + "0" * 24, {"attempts": 1}),
+        ]
+        items = orina_notify.pending_findings(rows)
+        self.assertEqual([(i["verdict"], i["react_code"])
+                          for i in items],
+                         [("unknown", "abcd1234")])
+        payload = orina_notify.build_draft(rows, now=NOW)
+        self.assertIn("`orina react abcd1234 ok|fix|stop`",
+                      payload["draft"])
+        self.assertEqual(
+            orina_notify.resolve_react_code(rows, "abcd1234"),
+            "abcd1234" + "0" * 24)
+        with self.assertRaises(orina_notify.NotifyDraftError):
+            orina_notify.resolve_react_code(rows, "eeee1234")
+        reacted = rows + [_row(feedback.FEEDBACK_ACTION, "allow",
+                               "R-FEEDBACK", "abcd1234" + "0" * 24,
+                               result="ok")]
+        self.assertEqual(orina_notify.pending_findings(reacted), [])
+        # 判定不明と boundary で前方一致が重なれば曖昧として止める
+        ambiguous = rows + [
+            _row(guardian.ACTION, "boundary", "R-Y",
+                 "abcd9999" + "0" * 24, {"attempts": 1})]
+        with self.assertRaises(orina_notify.NotifyDraftError):
+            orina_notify.resolve_react_code(ambiguous, "abcd")
+
     def test_grouped_reaction_clears_repeats_then_resurfaces(self):
         base = [
             _row(orina_patrol.ACTION, "boundary",
@@ -7967,6 +9757,580 @@ class OrinaReactRenotifyTest(unittest.TestCase):
         items = orina_notify.pending_findings(again)
         self.assertEqual([i["task_id"] for i in items], ["p3"])
         self.assertEqual(items[0]["repeats"], 1)
+
+    def test_notify_check_draft_unknown_pending_labels(self):
+        # 判定不明だけが未反応でも notify-check の件数は
+        # boundary/deny だけのラベルで数えず、未反応0件の
+        # 待機 (notify-check / notify-draft、日英) も unknown を
+        # 含む同じ物差しで出す
+        url = ("https://discord.com/api/webhooks/"
+               "123456789012345678/synthetic-token_"
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN", "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None) for key in env_keys}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": url}, f)
+                os.chmod(config_path, 0o600)
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+                for lang, waiting in (
+                        ([], "未反応の boundary / deny / unknown は0件"),
+                        (["--lang", "en"],
+                         "boundary / deny / unknown")):
+                    for command in ("notify-check", "notify-draft"):
+                        out, err = io.StringIO(), io.StringIO()
+                        self.assertEqual(orina_cli.main(
+                            argv + [command] + lang,
+                            out=out, err=err), 0)
+                        self.assertIn(waiting, out.getvalue())
+                        self.assertNotIn("synthetic-token",
+                                         out.getvalue())
+                decision = policy.Decision(
+                    "not-a-verdict", "R-X", "判定不明", "attempts=1")
+                ledger.append(
+                    ledger_path, tier="light", source=guardian.SOURCE,
+                    actor=guardian.ACTOR, action=guardian.ACTION,
+                    decision=decision, input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-check", "--json"],
+                    out=out, err=err), 0)
+                body = json.loads(out.getvalue())
+                self.assertEqual(body["pending"]["unknown"], 1)
+                self.assertEqual(body["pending"]["boundary"], 0)
+                self.assertEqual(
+                    body["pending_review"]["pending_count"], 1)
+                self.assertIsNone(body["waiting_for_boundary"])
+                for lang, label in (
+                        ([], "未反応の boundary / deny / unknown が 1 件"),
+                        (["--lang", "en"],
+                         "1 unreacted boundary / deny / unknown")):
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-check"] + lang,
+                        out=out, err=err), 0)
+                    self.assertIn(label, out.getvalue())
+        finally:
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_unknown_only_approved_send_and_renotify_schedule(self):
+        # 判定不明だけが未反応でも boundary と同じ集合として
+        # 承認後送信コマンドと再通知予定が出て、合成openerで
+        # 送った後も間隔・打ち切りが同じ物差しで効く。
+        # 打ち切り後は再通知予定ありとは言わない
+        url = ("https://discord.com/api/webhooks/"
+               "123456789012345678/synthetic-token_"
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN",
+                    "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None)
+                 for key in env_keys}
+        calls = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"id": "1"}'
+
+        def synthetic_opener(request, timeout):
+            calls.append(json.loads(
+                request.data.decode("utf-8"))["content"])
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": url}, f)
+                os.chmod(config_path, 0o600)
+                ledger.append(
+                    ledger_path, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION,
+                    decision=policy.Decision(
+                        "not-a-verdict", "R-X", "判定不明",
+                        "attempts=1"),
+                    input_text="canonical",
+                    target="0123456789abcdef", result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+
+                def draft():
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-draft", "--json"],
+                        out=out, err=err), 0, err.getvalue())
+                    return json.loads(out.getvalue())
+
+                def send(digest, *extra):
+                    out, err = io.StringIO(), io.StringIO()
+                    code = orina_cli.main(
+                        argv + ["notify-send", "--channel",
+                                "discord", "--confirm-send",
+                                "--draft-sha256", digest, *extra],
+                        out=out, err=err)
+                    return code, out.getvalue(), err.getvalue()
+
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(
+                    (payload["pending"], payload["boundary"],
+                     payload["unknown"]), (1, 0, 1))
+                self.assertIn("再通知は24時間間隔で最大3回まで",
+                              payload["draft"])
+                self.assertEqual(
+                    list(delivery["approved_send_commands"]),
+                    ["discord"])
+                self.assertIn(
+                    "--confirm-send --draft-sha256 "
+                    + payload["draft_sha256"],
+                    delivery["approved_send_commands"]["discord"])
+                self.assertTrue(
+                    delivery["approved_send_reaction_code"])
+                self.assertTrue(
+                    delivery["approved_send_renotify_scheduled"])
+                self.assertTrue(payload["renotify"]["eligible"])
+                self.assertFalse(payload["sent"])
+
+                code, out, err = send(payload["draft_sha256"])
+                self.assertEqual(code, 0, err)
+                self.assertEqual(calls, [payload["draft"]])
+                self.assertIn("次回再通知は", out)
+                self.assertIn("(1/3回送信、残り2回", out)
+                self.assertNotIn("synthetic-token", out + err)
+
+                # 間隔内はコマンドが出ても force は付かず、
+                # 打っても合成openerへ届かない
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(payload["renotify"]["sent_count"],
+                                 1)
+                self.assertFalse(payload["renotify"]["eligible"])
+                self.assertIsNotNone(
+                    payload["renotify"]["next_eligible_at"])
+                self.assertTrue(
+                    delivery["approved_send_renotify_scheduled"])
+                self.assertNotIn(
+                    "--force-renotify",
+                    delivery["approved_send_commands"]["discord"])
+                code, _out, err = send(payload["draft_sha256"])
+                self.assertEqual(code, 2)
+                self.assertIn("間隔内", err)
+                self.assertEqual(len(calls), 1)
+
+                for expected in (2, 3):
+                    code, out, err = send(
+                        payload["draft_sha256"],
+                        "--force-renotify")
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(len(calls), expected)
+                    payload = draft()
+                self.assertIn("打ち切り (3/3回送信、残り0回)", out)
+                delivery = payload["delivery"]
+                self.assertTrue(payload["renotify"]["exhausted"])
+                self.assertEqual(
+                    delivery["approved_send_commands"], {})
+                self.assertEqual(
+                    delivery["approved_send_blocked_reason"],
+                    "renotify_exhausted")
+                self.assertFalse(
+                    delivery["approved_send_renotify_scheduled"])
+                self.assertIn("再通知は打ち切り", payload["draft"])
+                code, _out, err = send(
+                    payload["draft_sha256"], "--force-renotify")
+                self.assertEqual(code, 2)
+                self.assertIn("打ち切る", err)
+                self.assertEqual(len(calls), 3)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_unknown_reacted_stops_renotify_and_draft(self):
+        # 判定不明へ反応済みのときは、送信済みでも再通知予定が
+        # 止まり、notify-draft に承認後コマンドが残らない
+        url = ("https://discord.com/api/webhooks/"
+               "123456789012345678/synthetic-token_"
+               "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN",
+                    "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None)
+                 for key in env_keys}
+        calls = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b'{"id": "1"}'
+
+        def synthetic_opener(request, timeout):
+            calls.append(request.data)
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": url}, f)
+                os.chmod(config_path, 0o600)
+                codes = []
+                for index in range(3):
+                    row = ledger.append(
+                        ledger_path, tier="light",
+                        source=guardian.SOURCE,
+                        actor=guardian.ACTOR,
+                        action=guardian.ACTION,
+                        decision=policy.Decision(
+                            "not-a-verdict", "R-X", "判定不明",
+                            "attempts=1"),
+                        input_text="canonical",
+                        target=f"{index:016x}",
+                        result="observed",
+                        policy_version=policy.POLICY_VERSION,
+                        detail={"attempts": 1})
+                    codes.append(
+                        orina_notify.react_code(row["task_id"]))
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+
+                def draft():
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-draft", "--json"],
+                        out=out, err=err), 0, err.getvalue())
+                    return json.loads(out.getvalue())
+
+                payload = draft()
+                self.assertEqual(
+                    (payload["pending"], payload["unknown"]),
+                    (3, 3))
+                self.assertTrue(payload["delivery"][
+                    "approved_send_renotify_scheduled"])
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "discord",
+                            "--confirm-send", "--draft-sha256",
+                            payload["draft_sha256"]],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertEqual(len(calls), 1)
+                old_digest = payload["draft_sha256"]
+
+                for code, reaction in zip(
+                        codes, ("ok", "fix", "stop")):
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["react", code, reaction],
+                        out=out, err=err), 0, err.getvalue())
+
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(
+                    (payload["pending"], payload["unknown"]),
+                    (0, 0))
+                self.assertEqual(payload["draft"], "")
+                self.assertEqual(
+                    delivery["approved_send_commands"], {})
+                self.assertFalse(
+                    delivery["approved_send_reaction_code"])
+                self.assertFalse(
+                    delivery["approved_send_renotify_scheduled"])
+                self.assertFalse(payload["sent"])
+                # 古い下書きの digest でも再通知は送れない
+                # (送るものが無い旨を出して正常終了し、合成
+                # opener へは届かない)
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "discord",
+                            "--confirm-send", "--draft-sha256",
+                            old_digest, "--force-renotify"],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertIn("送信していない", out.getvalue())
+                self.assertEqual(len(calls), 1)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_unknown_only_line_send_react_stops_renotify(self):
+        # LINE経路でも判定不明のみの下書きから合成送信→反応→
+        # 再通知停止まで通り、トークン・送信先IDは出ない
+        line_token = "synthetic-line-token-" + "x" * 40
+        line_to = "U" + "0123456789abcdef" * 2
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN",
+                    "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None)
+                 for key in env_keys}
+        calls = []
+
+        class Response:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b"{}"
+
+        def synthetic_opener(request, timeout):
+            calls.append((request.full_url,
+                          json.loads(request.data.decode("utf-8"))))
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(
+                        {"line_channel_access_token": line_token,
+                         "line_to": line_to}, f)
+                os.chmod(config_path, 0o600)
+                codes = []
+                for index in range(2):
+                    row = ledger.append(
+                        ledger_path, tier="light",
+                        source=guardian.SOURCE,
+                        actor=guardian.ACTOR,
+                        action=guardian.ACTION,
+                        decision=policy.Decision(
+                            "not-a-verdict", "R-X", "判定不明",
+                            "attempts=1"),
+                        input_text="canonical",
+                        target=f"{index:016x}",
+                        result="observed",
+                        policy_version=policy.POLICY_VERSION,
+                        detail={"attempts": 1})
+                    codes.append(
+                        orina_notify.react_code(row["task_id"]))
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+
+                def draft():
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-draft", "--json"],
+                        out=out, err=err), 0, err.getvalue())
+                    return json.loads(out.getvalue())
+
+                payload = draft()
+                self.assertEqual(
+                    (payload["pending"], payload["boundary"],
+                     payload["unknown"]), (2, 0, 2))
+                self.assertEqual(
+                    list(payload["delivery"]
+                         ["approved_send_commands"]), ["line"])
+                self.assertTrue(payload["delivery"][
+                    "approved_send_renotify_scheduled"])
+                old_digest = payload["draft_sha256"]
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "line",
+                            "--confirm-send", "--draft-sha256",
+                            old_digest],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(
+                    calls[0][0], orina_notify.LINE_PUSH_URL)
+                self.assertEqual(calls[0][1]["to"], line_to)
+                self.assertEqual(
+                    calls[0][1]["messages"],
+                    [{"type": "text", "text": payload["draft"]}])
+                self.assertNotIn(line_token,
+                                 out.getvalue() + err.getvalue())
+                self.assertNotIn(line_to,
+                                 out.getvalue() + err.getvalue())
+
+                for code, reaction in zip(codes, ("ok", "stop")):
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["react", code, reaction],
+                        out=out, err=err), 0, err.getvalue())
+
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(
+                    (payload["pending"], payload["unknown"]),
+                    (0, 0))
+                self.assertEqual(payload["draft"], "")
+                self.assertEqual(
+                    delivery["approved_send_commands"], {})
+                self.assertFalse(
+                    delivery["approved_send_renotify_scheduled"])
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "line",
+                            "--confirm-send", "--draft-sha256",
+                            old_digest, "--force-renotify"],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertIn("送信していない", out.getvalue())
+                self.assertEqual(len(calls), 1)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
+
+    def test_unknown_only_discord_send_react_stops_renotify(self):
+        # Discord経路でも判定不明のみの下書きから合成送信→反応→
+        # 再通知停止まで通り、webhook URLは出ない
+        webhook = ("https://discord.com/api/webhooks/"
+                   "123456789012345678/synthetic-token-"
+                   + "x" * 40)
+        env_keys = ("ORINA_DISCORD_WEBHOOK_URL",
+                    "ORINA_LINE_CHANNEL_ACCESS_TOKEN",
+                    "ORINA_LINE_TO")
+        saved = {key: os.environ.pop(key, None)
+                 for key in env_keys}
+        calls = []
+
+        class Response:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _size=-1):
+                return b""
+
+        def synthetic_opener(request, timeout):
+            calls.append((request.full_url,
+                          json.loads(request.data.decode("utf-8"))))
+            return Response()
+
+        original = orina_notify._default_opener
+        orina_notify._default_opener = synthetic_opener
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                config_path = os.path.join(tmp, "config.json")
+                ledger_path = os.path.join(tmp, "ledger.jsonl")
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump({"discord_webhook_url": webhook}, f)
+                os.chmod(config_path, 0o600)
+                codes = []
+                for index in range(2):
+                    row = ledger.append(
+                        ledger_path, tier="light",
+                        source=guardian.SOURCE,
+                        actor=guardian.ACTOR,
+                        action=guardian.ACTION,
+                        decision=policy.Decision(
+                            "not-a-verdict", "R-X", "判定不明",
+                            "attempts=1"),
+                        input_text="canonical",
+                        target=f"{index:016x}",
+                        result="observed",
+                        policy_version=policy.POLICY_VERSION,
+                        detail={"attempts": 1})
+                    codes.append(
+                        orina_notify.react_code(row["task_id"]))
+                argv = ["--config", config_path,
+                        "--ledger", ledger_path]
+
+                def draft():
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["notify-draft", "--json"],
+                        out=out, err=err), 0, err.getvalue())
+                    return json.loads(out.getvalue())
+
+                payload = draft()
+                self.assertEqual(
+                    (payload["pending"], payload["boundary"],
+                     payload["unknown"]), (2, 0, 2))
+                self.assertEqual(
+                    list(payload["delivery"]
+                         ["approved_send_commands"]), ["discord"])
+                self.assertTrue(payload["delivery"][
+                    "approved_send_renotify_scheduled"])
+                old_digest = payload["draft_sha256"]
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "discord",
+                            "--confirm-send", "--draft-sha256",
+                            old_digest],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0],
+                                 webhook + "?wait=true")
+                self.assertEqual(calls[0][1]["content"],
+                                 payload["draft"])
+                self.assertNotIn(webhook,
+                                 out.getvalue() + err.getvalue())
+
+                for code, reaction in zip(codes, ("ok", "stop")):
+                    out, err = io.StringIO(), io.StringIO()
+                    self.assertEqual(orina_cli.main(
+                        argv + ["react", code, reaction],
+                        out=out, err=err), 0, err.getvalue())
+
+                payload = draft()
+                delivery = payload["delivery"]
+                self.assertEqual(
+                    (payload["pending"], payload["unknown"]),
+                    (0, 0))
+                self.assertEqual(payload["draft"], "")
+                self.assertEqual(
+                    delivery["approved_send_commands"], {})
+                self.assertFalse(
+                    delivery["approved_send_renotify_scheduled"])
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(orina_cli.main(
+                    argv + ["notify-send", "--channel", "discord",
+                            "--confirm-send", "--draft-sha256",
+                            old_digest, "--force-renotify"],
+                    out=out, err=err), 0, err.getvalue())
+                self.assertIn("送信していない", out.getvalue())
+                self.assertEqual(len(calls), 1)
+        finally:
+            orina_notify._default_opener = original
+            for key, value in saved.items():
+                if value is not None:
+                    os.environ[key] = value
 
     def test_renotify_interval_and_cutoff(self):
         rows = [_row(guardian.ACTION, "boundary",
@@ -8011,6 +10375,143 @@ class OrinaReactRenotifyTest(unittest.TestCase):
         self.assertEqual(
             legacy["legacy_sends_without_fingerprint"], 1)
         self.assertTrue(legacy["eligible"])
+
+    def test_renotify_clock_delay_within_tolerance(self):
+        # 合成: 送信時に時計が3分遅れ (許容5分内)、後で補正。
+        # 実経過23時間57分では開かず、許容分を足した時刻で開く。
+        # 打ち切りは回数だけで決まり補正で再び開かない。
+        rows = [_row(guardian.ACTION, "boundary",
+                     "R-GUARDIAN-BURST", "abcd1234" + "0" * 24,
+                     {"attempts": 9})]
+        items = orina_notify.pending_findings(rows)
+        fingerprint = orina_notify.pending_fingerprint(items)
+        recorded = NOW - timedelta(hours=24)  # 実送信は3分後
+
+        def sent(ts):
+            return {"action": "external_send", "result": "done",
+                    "ts": ts.isoformat(),
+                    "detail": {"pending_fingerprint": fingerprint}}
+
+        status = orina_notify.renotify_status(
+            rows + [sent(recorded)], items, now=NOW)
+        self.assertFalse(status["eligible"])
+        self.assertEqual(
+            status["next_eligible_at"],
+            (recorded + timedelta(
+                hours=24,
+                seconds=ledger.CLOCK_SKEW_TOLERANCE_SECONDS)
+             ).isoformat())
+        # 実経過24時間 (記録から24時間3分) でもまだ開かず、
+        # 記録から24時間5分 (実経過24時間2分) で開く
+        status = orina_notify.renotify_status(
+            rows + [sent(recorded)], items,
+            now=NOW + timedelta(minutes=3))
+        self.assertFalse(status["eligible"])
+        status = orina_notify.renotify_status(
+            rows + [sent(recorded)], items,
+            now=NOW + timedelta(minutes=5))
+        self.assertTrue(status["eligible"])
+        # 許容いっぱい5分遅れでも実経過24時間未満では開かない
+        status = orina_notify.renotify_status(
+            rows + [sent(NOW - timedelta(hours=24, minutes=2))],
+            items, now=NOW + timedelta(minutes=2))
+        self.assertFalse(status["eligible"])
+        # 3回送信済みは補正後 (十分後) でも打ち切りのまま
+        three = rows + [sent(recorded - timedelta(hours=48)),
+                        sent(recorded - timedelta(hours=24)),
+                        sent(recorded)]
+        status = orina_notify.renotify_status(
+            three, items, now=NOW + timedelta(days=30))
+        self.assertTrue(status["exhausted"])
+        self.assertFalse(status["eligible"])
+        self.assertIsNone(status["next_eligible_at"])
+
+    def test_broken_ledger_blocks_react_and_correction(self):
+        # 合成のみ。未反応 boundary が残っていても台帳 verify
+        # が失敗する導入先では、react (ok/fix/stop) も既存反応
+        # への訂正 (--correct) も記録できず、台帳行は増えない。
+        # 合成を実反応に数えない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "ledger.jsonl")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-GUARDIAN-FIRST-SEEN",
+                "初出の接続元は境界扱いで記録し、遮断はしない",
+                "attempts=1")
+            codes = []
+            task_ids = []
+            for target in ("0123456789abcdef",
+                           "fedcba9876543210"):
+                row = ledger.append(
+                    ledger_path, tier="light",
+                    source=guardian.SOURCE, actor=guardian.ACTOR,
+                    action=guardian.ACTION, decision=decision,
+                    input_text="canonical", target=target,
+                    result="observed",
+                    policy_version=policy.POLICY_VERSION,
+                    detail={"attempts": 1})
+                codes.append(
+                    orina_notify.react_code(row["task_id"]))
+                task_ids.append(row["task_id"])
+            # 改変前は未反応2件で、1件へは反応を記録できる
+            self.assertEqual(
+                orina_notify.draft_from_ledger(
+                    ledger_path)["pending"], 2)
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(orina_cli.main(
+                ["--ledger", ledger_path, "react", codes[0],
+                 "ok"], out=out, err=err), 0, err.getvalue())
+            self.assertEqual(
+                orina_notify.draft_from_ledger(
+                    ledger_path)["pending"], 1)
+            self.assertTrue(ledger.verify(ledger_path)["ok"])
+
+            # 末尾1行 (反応行) だけ書き換えてチェーンを切る
+            with open(ledger_path, encoding="utf-8") as f:
+                lines = f.readlines()
+            self.assertEqual(len(lines), 3)
+            row = json.loads(lines[-1])
+            row["result"] = "tampered"
+            lines[-1] = json.dumps(
+                row, ensure_ascii=False) + "\n"
+            with open(ledger_path, "w", encoding="utf-8") as f:
+                f.writelines(lines)
+            self.assertFalse(ledger.verify(ledger_path)["ok"])
+            with open(ledger_path, "rb") as f:
+                before = f.read()
+
+            attempts = (
+                ["react", codes[1], "ok"],
+                ["react", codes[1], "fix",
+                 "--fix-kind", "judgment"],
+                ["react", codes[1], "stop"],
+                ["react", codes[0], "fix", "--correct"],
+            )
+            for extra in attempts:
+                out, err = io.StringIO(), io.StringIO()
+                rc = orina_cli.main(
+                    ["--ledger", ledger_path] + extra,
+                    out=out, err=err)
+                self.assertEqual(rc, 1, extra)
+                self.assertEqual(out.getvalue(), "", extra)
+                self.assertIn("記録しない", err.getvalue())
+                with open(ledger_path, "rb") as f:
+                    self.assertEqual(f.read(), before, extra)
+
+            # 直接の記録経路でも同じく追記しない
+            with self.assertRaises(feedback.BrokenChainError):
+                feedback.record_reaction(
+                    ledger_path, task_id=task_ids[1],
+                    reaction="ok")
+            with open(ledger_path, "rb") as f:
+                self.assertEqual(f.read(), before)
+            with open(ledger_path, encoding="utf-8") as f:
+                rows = [json.loads(line) for line in f
+                        if line.strip()]
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(
+                [r for r in rows
+                 if r["action"] == feedback.FEEDBACK_ACTION],
+                [rows[-1]])
 
     def test_cli_react_short_code_and_unknown_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8139,6 +10640,67 @@ class OrinaReactRenotifyTest(unittest.TestCase):
             self.assertEqual(
                 orina_cli.main(base + ["react", codes[1], "stop"],
                                out=out, err=err), 0)
+            self.assertIn("未反応は 1 件 → 0 件", out.getvalue())
+            self.assertEqual(
+                orina_notify.draft_from_ledger(
+                    ledger_path)["pending"], 0)
+
+    def test_notify_draft_local_react_carries_explicit_places(self):
+        # design partner 初日: 明示した置き場で init→patrol 相当の
+        # boundary を記録し notify-draft を見たとき、本文の素の
+        # react は既定台帳を見て止まる。ローカル表示・JSON に
+        # 置き場つき react が出て、そのまま打てば反応できる。
+        # 下書き本文と digest は送信用に素の形のまま変えない
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = os.path.join(tmp, "my ledger.jsonl")
+            config_path = os.path.join(tmp, "my config.json")
+            with open(config_path, "w", encoding="utf-8") as fh:
+                fh.write("{}")
+            decision = policy.Decision(
+                policy.BOUNDARY, "R-ORINA-SECRET-PERMS",
+                "秘密情報ファイルの権限が開いている",
+                "count=1")
+            row = ledger.append(
+                ledger_path, tier="light",
+                source=orina_patrol.SOURCE,
+                actor=orina_patrol.ACTOR,
+                action=orina_patrol.ACTION, decision=decision,
+                input_text="canonical", target="0123456789abcdef",
+                result="observed",
+                policy_version=policy.POLICY_VERSION,
+                detail={"count": 1, "subject": "secret:specified"})
+            code = orina_notify.react_code(row["task_id"])
+            base = ["--config", config_path,
+                    "--ledger", ledger_path]
+            expected = shlex.join(
+                ["orina"] + base + ["react", code, "ok|fix|stop"])
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                orina_cli.main(base + ["notify-draft"],
+                               out=out, err=err), 0, err.getvalue())
+            self.assertIn(f"`orina react {code} ok|fix|stop`",
+                          out.getvalue())
+            self.assertIn(expected, out.getvalue())
+            self.assertIn("送信しない", out.getvalue())
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                orina_cli.main(base + ["notify-draft", "--json"],
+                               out=out, err=err), 0, err.getvalue())
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["local_react_commands"],
+                             [expected])
+            self.assertNotIn(config_path, payload["draft"])
+            self.assertEqual(
+                payload["draft_sha256"],
+                orina_notify.draft_from_ledger(
+                    ledger_path)["draft_sha256"])
+            self.assertFalse(payload["sent"])
+            # 併記コマンドの置き場部分をそのまま使って反応できる
+            argv = shlex.split(expected)[1:-1] + ["ok"]
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                orina_cli.main(argv, out=out, err=err), 0,
+                err.getvalue())
             self.assertIn("未反応は 1 件 → 0 件", out.getvalue())
             self.assertEqual(
                 orina_notify.draft_from_ledger(
