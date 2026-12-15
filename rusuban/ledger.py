@@ -6,7 +6,14 @@ RadarJudge (local-llm/radar-judge/judge_log.py) の方式を汎用化したも�
 """
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows には無い。ロックは msvcrt で代用する
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # Unix には無い
+    msvcrt = None
 import hashlib
 import hmac
 import json
@@ -15,12 +22,139 @@ import os
 import re
 import secrets
 import stat
+import threading
 import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 JST = timezone(timedelta(hours=9))
 SCHEMA_VERSION = 1
+# 端末時計が数分進んだ状態で書かれた行は、時計が補正された直後に
+# 未来扱いになる。許容範囲内は壊れた台帳とせず、weekly・report・
+# 通知下書きも同じ範囲で数える (各モジュールはこの定数を参照)。
+# 範囲を超えた未来の行は従来どおり止める (fail-closed)。
+CLOCK_SKEW_TOLERANCE_SECONDS = 300
+
+_WINDOWS = os.name == "nt"
+
+
+class HeadChangedError(ValueError):
+    """expected_prev_hash と現在の末尾が違うため書かなかった。
+
+    確認した台帳の姿を前提に追記する呼び出し側が、競合で
+    別の行が継がれた場合だけを他の不正と分けて再確認できる
+    ようにする。行は書かれていない。
+    """
+
+
+def locking_available() -> bool:
+    """プロセス間ロックを使える環境か (flock か msvcrt)。"""
+    return fcntl is not None or msvcrt is not None
+
+
+def posix_permissions_meaningful() -> bool:
+    """st_mode の権限ビットで露出を判定できる環境か。
+
+    Windows の st_mode は実ACLではなく 0666/0444 程度の
+    合成値のため、0600判定に使うと通常ファイルが常に
+    「権限が広すぎる」になる。Windows では権限ビットを
+    判定材料にせず不明として扱う (ACL確認は未実施で、
+    その分だけ保証は弱い)。
+    """
+    return not _WINDOWS
+
+def system_load_average():
+    """1/5/15分の負荷平均。Windows には os.getloadavg が無い。
+
+    既定引数に os.getloadavg を直接書くと、関数定義の時点で
+    AttributeError になりモジュール自体が読み込めない。
+    ここを経由すれば読み込みは通り、呼び出し時に例外となる
+    ため、呼び出し側は従来どおり「負荷は不明」として扱える
+    (0 として扱わない)。
+    """
+    getloadavg = getattr(os, "getloadavg", None)
+    if getloadavg is None:
+        raise AttributeError("os.getloadavg はこの環境に無い")
+    return getloadavg()
+
+
+
+def lock_exclusive(fd: int) -> None:
+    """プロセス間排他ロック。Unix は flock、Windows は msvcrt。
+
+    どちらも無い環境では、ロックなしで書かずに止める
+    (fail-closed)。Windows の msvcrt は範囲ロックのため、
+    先頭1バイトを対象にそろえる。
+    """
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    elif msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+    else:
+        raise OSError("プロセス間ロックを使えない環境")
+
+
+def lock_shared(fd: int) -> None:
+    """プロセス間共有ロック。Windows には共有形が無いため排他で代用する。"""
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    elif msvcrt is not None:
+        lock_exclusive(fd)
+    else:
+        raise OSError("プロセス間ロックを使えない環境")
+
+
+def unlock(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        raise OSError("プロセス間ロックを使えない環境")
+
+
+def fsync_directory(directory: str) -> None:
+    """ディレクトリのエントリ自体を固定する。
+
+    Windows はディレクトリを fd で開けないため何もしない。
+    その分、新規ファイルの登録がクラッシュで消える保証は
+    Unix より弱い (ファイル本体の fsync は別途行う)。
+    """
+    if _WINDOWS:
+        return
+    fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def restrict_file_mode(fd: int, mode: int) -> None:
+    """ファイル権限を mode へ締める。Windows の mode ビットは
+    ACL を表さないため何もしない (締めたことにはしない)。"""
+    if _WINDOWS or not hasattr(os, "fchmod"):
+        return
+    os.fchmod(fd, mode)
+
+
+def _pread(fd: int, count: int, offset: int) -> bytes:
+    """offset から読む。os.pread の無い Windows では seek して読む
+    (呼び出し側はロックの中で読むため、位置の移動は競合しない)。"""
+    if hasattr(os, "pread"):
+        return os.pread(fd, count, offset)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
 
 DEFAULT_LEDGER = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -151,7 +285,8 @@ def _scan_chain_from(fd: int, now: datetime, records: list = None, *,
     終わり、JSON・hash・欄の集合/型/上限・キー順/整形が
     append の書く形で、prev_hash が前行の hash (先頭行なら
     genesis:empty) を指し、ts が書式どおりで未来でなく前行
-    より古くないこと (同じ秒は通す)。壊れた行を見つけたら
+    より古くないこと (同じ秒は通す)。未来は時計ずれ許容
+    (CLOCK_SKEW_TOLERANCE_SECONDS) の範囲内だけ通す。壊れた行を見つけたら
     そこで読み取りを止め、書かずに止める (fail-closed)。
     中身・記録先は例外文に出さない。ロックを取った同じ fd
     から読む (別に開き直すと確認と追記の間に記録先が
@@ -176,7 +311,7 @@ def _scan_chain_from(fd: int, now: datetime, records: list = None, *,
     offset = start_offset
     buffer = b""
     while offset < size:
-        chunk = os.pread(fd, min(65536, size - offset), offset)
+        chunk = _pread(fd, min(65536, size - offset), offset)
         if not chunk:
             raise _BrokenChain(rows)
         offset += len(chunk)
@@ -191,7 +326,8 @@ def _scan_chain_from(fd: int, now: datetime, records: list = None, *,
                 record_ts = _chain_ts(record)
             except ValueError:
                 raise _BrokenChain(rows) from None
-            if record_ts > now \
+            if record_ts > now + timedelta(
+                    seconds=CLOCK_SKEW_TOLERANCE_SECONDS) \
                     or (prev_ts is not None and record_ts < prev_ts) \
                     or record.get("prev_hash") != prev_hash:
                 raise _BrokenChain(rows)
@@ -214,8 +350,10 @@ def _scan_chain(fd: int, now: datetime, records: list = None) -> tuple:
     return rows, head
 
 
-def _chain_prev_hash(fd: int, now: datetime) -> str:
-    return _scan_chain(fd, now)[1]
+def _chain_prev_hash(fd: int, now: datetime) -> tuple:
+    """(head, 末尾ts) を返す。末尾tsは追記時刻の巻き戻り防止用。"""
+    _rows, head, _end, last_ts = _scan_chain_from(fd, now)
+    return head, last_ts
 
 
 # append 自体が書く行の欄の上限。gate 経由の行は gate 側でも
@@ -428,12 +566,7 @@ def _fsync_dirs(dirs) -> None:
             continue
         seen.add(directory)
         try:
-            fd = os.open(directory,
-                         os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+            fsync_directory(directory)
         except OSError:
             raise OSError("台帳の記録先を固定できない") from None
 
@@ -482,6 +615,11 @@ def _check_dirs_not_other_writable(dirs) -> None:
     消せないため通す。既存の親の権限は変えず、記録先は
     例外文に出さない。
     """
+    if _WINDOWS:
+        # Windows の mode ビットは ACL を表さず、通常の
+        # ディレクトリでも他者書き込み可に見える。ACL の
+        # 確認は未実装で、ここでは判定しない (弱い保証)。
+        return
     seen=set()
     for directory in dirs:
         if directory in seen:
@@ -494,6 +632,89 @@ def _check_dirs_not_other_writable(dirs) -> None:
         if stat.S_ISDIR(st.st_mode) and st.st_mode & 0o002 \
                 and not st.st_mode & stat.S_ISVTX:
             raise OSError("台帳の記録先の親または祖先が他者書き込み可")
+
+
+def assert_appendable(path: str = DEFAULT_LEDGER, *,
+                      verified_checkpoint_path: str = None,
+                      checkpoint_key=None) -> None:
+    """append が intent 行を書ける状態か、書かずに確かめる。
+
+    承認カードの消費前に呼ぶための確認 (実作用配線90)。台帳が
+    壊れている・開けない・固定できない状態で先にカードを消費
+    すると、handler 未実行でも承認が焼けて consumed_no_intent
+    の人の確認待ちになる。append の追記前確認 (親・祖先の権限、
+    通常ファイル、ロック、権限固定、チェーン走査、fsync、
+    差し替え確認) を同じ順で通し、失敗は append と同じ型で
+    上げる。行は書かない (記録先が無ければ append と同じく
+    空ファイルと親だけ作って固定する)。確認後に状態が変わる
+    競合までは防げず、その場合の intent 失敗は従来どおり
+    consumed_no_intent として人の確認へ回る。
+    """
+    path = _recordable_path(path)
+    if (verified_checkpoint_path is None) != (checkpoint_key is None):
+        raise ValueError(
+            "検証済みチェックポイントの記録先と鍵は両方渡す")
+    if verified_checkpoint_path is not None:
+        verified_checkpoint_path = _recordable_path(
+            verified_checkpoint_path)
+        checkpoint_key = _checkpoint_key_bytes(checkpoint_key)
+    parent = os.path.dirname(path)
+    missing = []
+    ancestor = parent
+    while not os.path.lexists(ancestor):
+        missing.append(ancestor)
+        up = os.path.dirname(ancestor)
+        if up == ancestor:
+            break
+        ancestor = up
+    _check_dirs_not_other_writable(
+        _ancestor_dirs(parent)
+        + _ancestor_dirs(os.path.realpath(parent)))
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise type(exc)(
+            f"台帳の記録先の親を作れない ({type(exc).__name__})"
+        ) from None
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NONBLOCK", 0), 0o600)
+    except OSError as exc:
+        raise type(exc)(
+            f"台帳の記録先を開けない ({type(exc).__name__})"
+        ) from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("台帳の記録先が通常ファイルでない")
+        lock_exclusive(fd)
+        try:
+            mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            if not _WINDOWS and mode & 0o022:
+                try:
+                    restrict_file_mode(fd, mode & ~0o022)
+                except OSError:
+                    raise OSError(
+                        "台帳の記録先の権限を固定できない") from None
+            now = datetime.now(JST).replace(microsecond=0)
+            if verified_checkpoint_path is not None:
+                _prev_hash_with_checkpoint(
+                    fd, verified_checkpoint_path, checkpoint_key, now)
+            else:
+                _chain_prev_hash(fd, now)
+            os.fsync(fd)
+            _fsync_dirs(
+                [os.path.dirname(os.path.realpath(path)), parent]
+                + [os.path.dirname(d) for d in missing])
+            if not _path_is_open_file(path, fd):
+                raise OSError("台帳の記録先が差し替わっている")
+            _check_dirs_not_other_writable(
+                _ancestor_dirs(parent)
+                + _ancestor_dirs(
+                    os.path.dirname(os.path.realpath(path))))
+        finally:
+            unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def append(path: str = DEFAULT_LEDGER, *, tier: str, source: str,
@@ -654,15 +875,15 @@ def append(path: str = DEFAULT_LEDGER, *, tier: str, source: str,
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("台帳の記録先が通常ファイルでない")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_exclusive(fd)
         # 既存の台帳がグループ・他者書き込み可のままだと、intent
         # を確認した後に第三者が行を書き換え・切り捨てできる。
         # ロックの中で書き込み権限だけ落としてから追記し、
         # 落とせなければ書かずに止める (読み取り権限は変えない)
         mode = stat.S_IMODE(os.fstat(fd).st_mode)
-        if mode & 0o022:
+        if not _WINDOWS and mode & 0o022:
             try:
-                os.fchmod(fd, mode & ~0o022)
+                restrict_file_mode(fd, mode & ~0o022)
             except OSError:
                 raise OSError(
                     "台帳の記録先の権限を固定できない") from None
@@ -676,17 +897,21 @@ def append(path: str = DEFAULT_LEDGER, *, tier: str, source: str,
         try:
             now = datetime.now(JST).replace(microsecond=0)
             if verified_checkpoint_path is not None:
-                prev_hash = _prev_hash_with_checkpoint(
+                prev_hash, last_ts = _prev_hash_with_checkpoint(
                     fd, verified_checkpoint_path, checkpoint_key, now)
             else:
-                prev_hash = _chain_prev_hash(fd, now)
+                prev_hash, last_ts = _chain_prev_hash(fd, now)
+            # 時計補正直後は末尾行が許容範囲内の未来にあることが
+            # ある。新しい行の時刻を末尾より古く書くと次の走査で
+            # 巻き戻りとして壊れるため、末尾時刻へ寄せる
+            record_ts = max(now, last_ts) if last_ts else now
             if expected_prev_hash and prev_hash != expected_prev_hash:
-                raise ValueError(
+                raise HeadChangedError(
                     "台帳が検証チェックポイントから変化している")
             record = {
                 "schema": SCHEMA_VERSION,
                 "task_id": task_id or uuid.uuid4().hex,
-                "ts": now.isoformat(timespec="seconds"),
+                "ts": record_ts.isoformat(timespec="seconds"),
                 "tier": tier,
                 "source": source,
                 "actor": actor,
@@ -751,29 +976,87 @@ def append(path: str = DEFAULT_LEDGER, *, tier: str, source: str,
         except BaseException:
             if write_attempted:
                 # 切り戻し自体の失敗で元の失敗を差し替えない。
+                # 一時的な失敗で部分行が残ると台帳全体が以後
+                # 使えなくなり、消費済みカードの分類も
+                # consumed_no_intent から mismatch へ落ちるため、
+                # ロックを持ったまま切り戻しと固定を数回試す
+                # (どちらも同じ大きさへの操作で冪等)。最後まで
                 # 切り戻せなければ追記前確認が以後を止める
                 # (fail-closed) ため、記録なしの実行にはならない
-                try:
-                    os.ftruncate(fd, original_size)
-                    os.fsync(fd)
-                except OSError:
-                    pass
+                for _attempt in range(3):
+                    try:
+                        os.ftruncate(fd, original_size)
+                        os.fsync(fd)
+                        break
+                    except OSError:
+                        continue
             raise
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock(fd)
     finally:
         os.close(fd)
 
 
+def _parse_loose_line(line: bytes):
+    try:
+        return json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ValueError("台帳が壊れている") from None
+
+
 def read_all(path: str = DEFAULT_LEDGER) -> list:
-    if not os.path.exists(path):
+    """台帳の全行を緩く読む。まだ無ければ空。
+
+    置き場が FIFO・デバイスへ差し替わっていると素の open は
+    書き手待ちで止まる (合成で実測: 5秒で戻らない)。止まら
+    ない開き方で通常ファイルか確かめてから読む。壊れたリンク
+    は「まだ無い」として空にしない (記録が消えた姿を空の台帳
+    として集計・確認へ渡さないため)。追記途中の姿を読まない
+    よう append の排他ロックと対になる共有ロックの中で読む。
+    1行は厳密走査と同じ _MAX_LINE_BYTES で区切る。素の行反復は
+    改行の無い巨大な1行を全部メモリへ溜めてから返すため (合成
+    8MiB行がそのまま通り、ピーク約17MB)、上限を超えた時点で
+    壊れているとして止める。不正な UTF-8・JSON も中身を出さず
+    同じ ValueError に寄せる。パス・中身は例外文に出さない。
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) \
+        | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise ValueError("台帳が壊れている") from None
         return []
-    rows = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if line.strip():
-                rows.append(json.loads(line))
-    return rows
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("台帳が壊れている")
+        lock_shared(fd)
+        try:
+            rows = []
+            buffer = b""
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while True:
+                    idx = buffer.find(b"\n")
+                    if idx < 0:
+                        break
+                    line, buffer = buffer[:idx], buffer[idx + 1:]
+                    if len(line) > _MAX_LINE_BYTES:
+                        raise ValueError("台帳が壊れている")
+                    if line.strip():
+                        rows.append(_parse_loose_line(line))
+                if len(buffer) > _MAX_LINE_BYTES:
+                    raise ValueError("台帳が壊れている")
+            if buffer.strip():
+                rows.append(_parse_loose_line(buffer))
+            return rows
+        finally:
+            unlock(fd)
+    finally:
+        os.close(fd)
 
 
 def _strict_chain(path, now: datetime, collect: bool = False) -> tuple:
@@ -803,7 +1086,7 @@ def _strict_chain(path, now: datetime, collect: bool = False) -> tuple:
         # 追記中 (intent の書き込み途中) の姿を読んで壊れている
         # と答えないよう、append の排他ロックと対になる共有
         # ロックの中で確かめる
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        lock_shared(fd)
         records = [] if collect else None
         try:
             rows, head = _scan_chain(fd, now, records)
@@ -813,7 +1096,7 @@ def _strict_chain(path, now: datetime, collect: bool = False) -> tuple:
             return (False, exc.index, None, exc.index,
                     "台帳が壊れている", records or [])
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock(fd)
         return True, rows, head, None, "", records or []
     except OSError as exc:
         return (False, 0, None, None,
@@ -880,6 +1163,29 @@ def _strict_rows(path) -> list:
     return records
 
 
+# snapshot の解析キャッシュ。台帳全バイトの SHA-256 が、厳密走査を
+# 通したときのバイト列と一致するときだけ解析済みの行を再利用する。
+# 同長改変・mtime 偽装でもバイト列が違えば必ず再走査になるため、
+# 改ざん検知は弱まらない。壊れた結果はキャッシュしない (未来 ts で
+# 壊れた台帳が時刻の経過で正常になる形を古い答えで固定しないため)。
+_SNAPSHOT_CACHE = {}
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
+_SNAPSHOT_CACHE_MAX_ENTRIES = 4
+_SNAPSHOT_CACHE_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _copy_records(records):
+    """厳密走査を通った行の写し。欄は不変のスカラーと detail
+    (スカラー値の dict) だけなので、この深さで十分に切り離せる。"""
+    copied = []
+    for record in records:
+        row = dict(record)
+        if isinstance(row.get("detail"), dict):
+            row["detail"] = dict(row["detail"])
+        copied.append(row)
+    return copied
+
+
 def snapshot(path: str = DEFAULT_LEDGER) -> dict:
     """厳密な走査1回の結果を {ok, rows, broken_at, reason} で返す。
 
@@ -891,11 +1197,76 @@ def snapshot(path: str = DEFAULT_LEDGER) -> dict:
     場合は壊れた行より前の確認済みの行だけを rows に入れ、
     記録先・中身は理由に出さない。まだ無い記録先と空の
     既存ファイルは ok で0行。
+
+    同じバイト列の再読は解析キャッシュで返す (上記コメント参照)。
+    共有ロックの中でバイト列のハッシュと厳密走査を同じ fd に対して
+    行うため、確認した姿とキャッシュへ入れる姿は食い違わない。
+    返す行は写しで、呼び出し側の書き換えはキャッシュへ届かない。
     """
-    ok, _count, _head, broken_at, reason, records = _strict_chain(
-        path, datetime.now(JST).replace(microsecond=0), collect=True)
-    return {"ok": ok, "rows": records, "broken_at": broken_at,
-            "reason": reason}
+    now = datetime.now(JST).replace(microsecond=0)
+    try:
+        plain = _recordable_path(path)
+    except ValueError:
+        return {"ok": False, "rows": [], "broken_at": None,
+                "reason": "台帳の記録先が不正"}
+    if not os.path.lexists(plain):
+        return {"ok": True, "rows": [], "broken_at": None, "reason": ""}
+    try:
+        fd = os.open(plain, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        return {"ok": False, "rows": [], "broken_at": None,
+                "reason": f"台帳を読めない ({type(exc).__name__})"}
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return {"ok": False, "rows": [], "broken_at": None,
+                    "reason": "台帳の記録先が通常ファイルでない"}
+        lock_shared(fd)
+        try:
+            cache_key = None
+            if st.st_size <= _SNAPSHOT_CACHE_MAX_BYTES:
+                digest = hashlib.sha256()
+                offset = 0
+                while offset < st.st_size:
+                    chunk = _pread(
+                        fd, min(262144, st.st_size - offset), offset)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    offset += len(chunk)
+                if offset == st.st_size:
+                    cache_key = (plain, st.st_dev, st.st_ino,
+                                 st.st_size, digest.hexdigest())
+                    with _SNAPSHOT_CACHE_LOCK:
+                        cached = _SNAPSHOT_CACHE.get(cache_key)
+                    if cached is not None:
+                        return {"ok": True,
+                                "rows": _copy_records(cached),
+                                "broken_at": None, "reason": ""}
+            records = []
+            try:
+                _scan_chain(fd, now, records)
+            except _BrokenChain as exc:
+                return {"ok": False, "rows": records,
+                        "broken_at": exc.index,
+                        "reason": "台帳が壊れている"}
+            if cache_key is not None:
+                with _SNAPSHOT_CACHE_LOCK:
+                    _SNAPSHOT_CACHE[cache_key] = _copy_records(records)
+                    while len(_SNAPSHOT_CACHE) \
+                            > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                        _SNAPSHOT_CACHE.pop(
+                            next(iter(_SNAPSHOT_CACHE)))
+            return {"ok": True, "rows": records, "broken_at": None,
+                    "reason": ""}
+        finally:
+            unlock(fd)
+    except OSError as exc:
+        return {"ok": False, "rows": [], "broken_at": None,
+                "reason": f"台帳を読めない ({type(exc).__name__})"}
+    finally:
+        os.close(fd)
 
 
 def stats_from_rows(rows: list) -> dict:
@@ -983,7 +1354,7 @@ def _parse_checkpoint_line(line: bytes, now: datetime) -> dict:
         ts = _chain_ts(record)
     except ValueError:
         raise ValueError("チェックポイント記録が壊れている") from None
-    if ts > now:
+    if ts > now + timedelta(seconds=CLOCK_SKEW_TOLERANCE_SECONDS):
         raise ValueError("チェックポイント記録が壊れている")
     return record
 
@@ -998,7 +1369,7 @@ def _read_checkpoints(fd: int, now: datetime) -> list:
     size = os.fstat(fd).st_size
     points, offset, buffer = [], 0, b""
     while offset < size:
-        chunk = os.pread(fd, min(65536, size - offset), offset)
+        chunk = _pread(fd, min(65536, size - offset), offset)
         if not chunk:
             raise ValueError("チェックポイント記録が壊れている")
         offset += len(chunk)
@@ -1088,12 +1459,12 @@ def record_checkpoint(path: str = DEFAULT_LEDGER,
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(
                 "チェックポイントの記録先が通常ファイルでない")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        lock_exclusive(fd)
         try:
             mode = stat.S_IMODE(os.fstat(fd).st_mode)
-            if mode & 0o022:
+            if not _WINDOWS and mode & 0o022:
                 try:
-                    os.fchmod(fd, mode & ~0o022)
+                    restrict_file_mode(fd, mode & ~0o022)
                 except OSError:
                     raise OSError(
                         "チェックポイントの記録先の権限を"
@@ -1154,7 +1525,7 @@ def record_checkpoint(path: str = DEFAULT_LEDGER,
                     "ts": point["ts"],
                     "checkpoints": len(points) + 1}
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock(fd)
     finally:
         os.close(fd)
 
@@ -1213,11 +1584,11 @@ def _checkpoint_points(checkpoint_path, now) -> list:
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError("チェックポイント記録が壊れている")
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        lock_shared(fd)
         try:
             return _read_checkpoints(fd, now)
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock(fd)
     finally:
         os.close(fd)
 
@@ -1519,7 +1890,7 @@ def write_verified_checkpoint(path: str = DEFAULT_LEDGER,
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("台帳の記録先が通常ファイルでない")
             dev, ino = st.st_dev, st.st_ino
-            fcntl.flock(fd, fcntl.LOCK_SH)
+            lock_shared(fd)
             try:
                 rows, head, end, last_ts = _scan_chain_from(fd, now)
                 # 走査した姿と接頭辞ハッシュがずれないよう、
@@ -1529,7 +1900,7 @@ def write_verified_checkpoint(path: str = DEFAULT_LEDGER,
             except _BrokenChain:
                 raise ValueError("台帳が壊れている") from None
             finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                unlock(fd)
         finally:
             os.close(fd)
     fields = {
@@ -1672,7 +2043,8 @@ def _read_verified_checkpoint(checkpoint_path, raw_key, now) -> tuple:
         created = _chain_ts({"ts": record["created_at"]})
     except ValueError:
         return None, "malformed"
-    if created > now:
+    if created > now + timedelta(
+            seconds=CLOCK_SKEW_TOLERANCE_SECONDS):
         return None, "malformed"
     fields = {name: record[name]
               for name in _VERIFIED_CHECKPOINT_FIELDS}
@@ -1688,7 +2060,7 @@ def _prefix_sha256(fd: int, byte_offset: int) -> str:
     digest = hashlib.sha256()
     offset = 0
     while offset < byte_offset:
-        chunk = os.pread(fd, min(262144, byte_offset - offset), offset)
+        chunk = _pread(fd, min(262144, byte_offset - offset), offset)
         if not chunk:
             raise _CheckpointMismatch(
                 "台帳がチェックポイントと一致しない")
@@ -1700,14 +2072,14 @@ def _prefix_sha256(fd: int, byte_offset: int) -> str:
 def _boundary_line(fd: int, byte_offset: int) -> bytes:
     """byte_offset で終わる行 (改行を除く) を後ろ向きに読む。"""
     end = byte_offset - 1  # 末尾の改行の位置
-    if os.pread(fd, 1, end) != b"\n":
+    if _pread(fd, 1, end) != b"\n":
         raise _CheckpointMismatch("台帳がチェックポイントと一致しない")
     floor = max(0, end - _MAX_LINE_BYTES - 1)
     pos = end
     buffer = b""
     while pos > floor:
         start = max(floor, pos - 65536)
-        chunk = os.pread(fd, pos - start, start)
+        chunk = _pread(fd, pos - start, start)
         if not chunk:
             raise _CheckpointMismatch(
                 "台帳がチェックポイントと一致しない")
@@ -1757,26 +2129,31 @@ def _verify_tail_from_checkpoint(fd: int, fields: dict,
                 "台帳がチェックポイントと一致しない") from None
         if record["hash"] != fields["head_hash"] \
                 or record["ts"] != fields["last_ts"] \
-                or last_ts > now:
+                or last_ts > now + timedelta(
+                    seconds=CLOCK_SKEW_TOLERANCE_SECONDS):
             raise _CheckpointMismatch(
                 "台帳がチェックポイントと一致しない")
-    rows, head, _end, _ts = _scan_chain_from(
+    rows, head, _end, tail_ts = _scan_chain_from(
         fd, now, start_offset=fields["byte_offset"],
         start_rows=fields["rows"],
         start_prev_hash=fields["head_hash"],
         start_prev_ts=last_ts)
-    return rows, head
+    return rows, head, tail_ts if tail_ts is not None else last_ts
 
 
 def _prev_hash_with_checkpoint(fd: int, checkpoint_path, raw_key,
-                               now: datetime) -> str:
-    """append の追記前確認。使えるチェックポイントが無ければ全走査。"""
+                               now: datetime) -> tuple:
+    """append の追記前確認。使えるチェックポイントが無ければ全走査。
+
+    (head, 末尾ts) を返す。
+    """
     fields, status = _read_verified_checkpoint(
         checkpoint_path, raw_key, now)
     if status != "ok":
         return _chain_prev_hash(fd, now)
-    _rows, head = _verify_tail_from_checkpoint(fd, fields, now)
-    return head
+    _rows, head, last_ts = _verify_tail_from_checkpoint(
+        fd, fields, now)
+    return head, last_ts
 
 
 def verify_fast(path: str = DEFAULT_LEDGER,
@@ -1842,9 +2219,10 @@ def verify_fast(path: str = DEFAULT_LEDGER,
                     "head_hash": None, "broken_at": None,
                     "reason": "台帳の記録先が通常ファイルでない",
                     "scanned_rows": 0}
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        lock_shared(fd)
         try:
-            rows, head = _verify_tail_from_checkpoint(fd, fields, now)
+            rows, head, _last_ts = _verify_tail_from_checkpoint(
+            fd, fields, now)
         except _CheckpointMismatch:
             return {**result, "ok": False, "rows": fields["rows"],
                     "head_hash": None, "broken_at": None,
@@ -1856,7 +2234,7 @@ def verify_fast(path: str = DEFAULT_LEDGER,
                     "reason": "台帳が壊れている",
                     "scanned_rows": exc.index - fields["rows"]}
         finally:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            unlock(fd)
         return {**result, "ok": True, "rows": rows,
                 "head_hash": head, "broken_at": None, "reason": "",
                 "scanned_rows": rows - fields["rows"]}
@@ -1885,8 +2263,8 @@ def _read_checkpoint_key_file(plain: str, *, tighten: bool = True) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError("チェックポイントの鍵が通常ファイルでない")
-        if tighten and stat.S_IMODE(st.st_mode) != 0o600:
-            os.fchmod(fd, 0o600)
+        if tighten and not _WINDOWS and stat.S_IMODE(st.st_mode) != 0o600:
+            restrict_file_mode(fd, 0o600)
         raw = os.read(fd, 4096)
     finally:
         os.close(fd)
@@ -1921,7 +2299,7 @@ def load_or_create_checkpoint_key(path: str = DEFAULT_CHECKPOINT_KEY):
     except FileExistsError:
         return _read_checkpoint_key_file(plain), False
     try:
-        os.fchmod(fd, 0o600)
+        restrict_file_mode(fd, 0o600)
         view = memoryview((key.hex() + "\n").encode("ascii"))
         while view:
             view = view[os.write(fd, view):]
@@ -1930,6 +2308,44 @@ def load_or_create_checkpoint_key(path: str = DEFAULT_CHECKPOINT_KEY):
         os.close(fd)
     _fsync_dirs([parent])
     return key, True
+
+
+def checkpoint_paths_for(path: str = DEFAULT_LEDGER) -> tuple:
+    """台帳ごとの (検証済みチェックポイント, 鍵) の置き場を返す。
+
+    既定台帳は従来の data/ 配下の固定名。それ以外の台帳は台帳名へ
+    接尾辞を付けた隣のファイルにし、同じディレクトリの別台帳の
+    チェックポイントを取り違えて追記を止める形を作らない。
+    """
+    plain = _recordable_path(path)
+    if plain == _recordable_path(DEFAULT_LEDGER):
+        return DEFAULT_VERIFIED_CHECKPOINT, DEFAULT_CHECKPOINT_KEY
+    return (plain + ".verified-checkpoint.json",
+            plain + ".checkpoint.key")
+
+
+def checkpoint_kwargs_for(path: str = DEFAULT_LEDGER) -> dict:
+    """append へ渡すチェックポイント引数を、使える場合だけ返す。
+
+    チェックポイントと鍵の両方が既にあるときだけ
+    {verified_checkpoint_path, checkpoint_key} を返し、無ければ
+    空 dict (append は従来の全走査)。ここでは何も作らない:
+    鍵やチェックポイントの新規作成は定期固定側の明示実行に限る。
+    鍵が読めない・形が違う場合も空 dict で全走査へ落ちるため、
+    検証を省略して通すことはない。MAC が正しいのに台帳と
+    食い違う場合は append 側が書かずに止める (fail-closed)。
+    鍵の中身は戻り値以外に出さない。
+    """
+    try:
+        checkpoint_path, key_path = checkpoint_paths_for(path)
+        if not os.path.lexists(checkpoint_path) \
+                or not os.path.lexists(key_path):
+            return {}
+        key = _read_checkpoint_key_file(key_path, tighten=False)
+    except Exception:
+        return {}
+    return {"verified_checkpoint_path": checkpoint_path,
+            "checkpoint_key": key}
 
 
 def run_periodic_checkpoint(path: str = DEFAULT_LEDGER,
@@ -2021,6 +2437,10 @@ def _key_permission_material(status: dict) -> dict:
                          "新しい鍵の固定で置き換わる点も含める")
         held_reason = ("固定を実行すると鍵ファイルの新規作成も起きるため、"
                        "その作用を含む承認が無い間は固定を止める")
+    elif mode is None and _WINDOWS:
+        decision = ("Windowsでは鍵の権限ビットを判定材料にしないため、"
+                    "0600へ締め直す判断は要らない (ACLは未確認)")
+        held_reason = None
     elif mode is None:
         decision = "鍵の権限を測れないため、通常ファイルかどうかを含む切り分けが先"
         held_reason = "鍵の状態が確定しない間は固定を止める"
@@ -2221,9 +2641,15 @@ def _unpinned_tail(result: dict, ledger_path, fields) -> dict:
         return {**tail, "reason": "ledger_shorter_than_checkpoint"}
     if fields is not None and fields["byte_offset"] > 0:
         try:
-            fd = os.open(ledger_path, os.O_RDONLY)
+            # 確認後に台帳が FIFO へ差し替えられると素の open は
+            # 書き手待ちで戻らないため、O_NONBLOCK で開いて
+            # 通常ファイルか確かめてから接頭辞を読む
+            fd = os.open(ledger_path, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0))
             try:
-                matches = os.fstat(fd).st_size >= \
+                info = os.fstat(fd)
+                matches = stat.S_ISREG(info.st_mode) and \
+                    info.st_size >= \
                     fields["byte_offset"] and hmac.compare_digest(
                         _prefix_sha256(fd, fields["byte_offset"]),
                         fields["prefix_sha256"])
@@ -2315,7 +2741,7 @@ def checkpoint_status(verified_checkpoint_path: str =
     base["key_present"] = True
     try:
         key_stat = os.lstat(key_plain)
-        if stat.S_ISREG(key_stat.st_mode):
+        if stat.S_ISREG(key_stat.st_mode) and not _WINDOWS:
             key_mode = stat.S_IMODE(key_stat.st_mode)
             base["key_mode_octal"] = f"{key_mode:04o}"
             base["key_permissions_loose"] = bool(key_mode & 0o077)
